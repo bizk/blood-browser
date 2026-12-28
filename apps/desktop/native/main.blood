@@ -8,7 +8,7 @@ enum Msg {
     NewTab, Select(u64), Close(u64), Cycle(i64), Reorder(i64), FocusAddress(ui.Id)
     Edit(ui.FieldChange), EditExtension(ui.FieldChange), Go, Open(str)
     Reload, Stop, History(i64), Input(ui.InputEvent)
-    Show(Panel), Bookmark, RemoveBookmark(str), ClearHistory
+    Show(Panel), ToggleMenu, Bookmark, RemoveBookmark(str), ClearHistory
     Install, Uninstall(str), ExtensionAction(str), Restart
 }
 
@@ -22,6 +22,8 @@ struct Tab {
     request_id: str = ""
     navigate_id: u64 = 0
     command_id: u64 = 0
+    history_id: u64 = 0
+    history_step: i64 = 0
     image: ui.ImageId = ui.ImageId.none()
     loading: bool = false
     crashed: bool = false
@@ -41,12 +43,13 @@ struct State {
     extensions: Vec<Extension> = []
     actions: Vec<Msg> = []
     panel: Panel = .Page
+    menu_open: bool = false
     profile: Profile = Profile {}
     dirty: bool = false
     offline: bool = false
     notice: str = ""
-    width: u32 = 1084
-    height: u32 = 640
+    width: u32 = 1100
+    height: u32 = 690
 }
 
 fn show_address(mut s: State) {
@@ -61,6 +64,7 @@ fn select(mut s: State, position: u64) {
     if position >= s.tabs.len() { return }
     s.selected = position
     s.panel = .Page
+    s.menu_open = false
     s.dirty = true
     show_address(mut s)
 }
@@ -76,11 +80,22 @@ fn attach(mut e: Engine, s: State, target: str, url: str) -> Option<Tab> {
     let _ = e.send("Page.enable", "{}", session)
     let _ = e.send("Network.enable", "{}", session)
     metrics(mut e, s, session)
-    let _ = e.send("Page.startScreencast", "{\"format\":\"png\"}", session)
     let tree = e.request("Page.getFrameTree", "{}", session) ?? return .None
     let result = tree.get_view("result") ?? return .None
     let frame = (result.get_view("frameTree") ?? return .None).get_view("frame") ?? return .None
     .Some(Tab { target: target.clone(), session, frame_id: str_prop(frame, "id"), url: url.clone() })
+}
+
+fn update_cast(mut e: Engine, s: State) {
+    let session = if !e.dead && s.panel is .Page && !s.tabs.is_empty() && !s.tabs[s.selected].crashed {
+        s.tabs[s.selected].session
+    } else { "" }
+    if session == e.cast_session { return }
+    if e.cast_session != "" { let _ = e.send("Page.stopScreencast", "{}", e.cast_session) }
+    e.cast_session = session.clone()
+    if session != "" {
+        let _ = e.send("Page.startScreencast", "{\"format\":\"png\",\"maxFramesInFlight\":1}", session)
+    }
 }
 
 fn close_target(mut e: Engine, target: str) {
@@ -97,6 +112,7 @@ fn create_tab(mut e: Engine, s: State) -> Option<Tab> {
 }
 
 fn navigate(mut e: Engine, mut tab: Tab, url: str) {
+    tab.history_id = 0
     tab.navigate_id = e.send("Page.navigate", "{\"url\":${q(url)}}", tab.session)
     tab.pending_url = url.clone()
     tab.loading = tab.navigate_id != 0
@@ -104,6 +120,7 @@ fn navigate(mut e: Engine, mut tab: Tab, url: str) {
 }
 
 fn navigation_command(mut e: Engine, mut tab: Tab, method: str, params: str) {
+    tab.history_id = 0
     tab.command_id = e.send(method, params, tab.session)
     tab.error = ""
 }
@@ -243,6 +260,18 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.
     let i = s.tabs.find_index({ tab => tab.session == session }) ?? return false
     let id = int_prop(message, "id")
     if id != 0 {
+        if id == s.tabs[i].history_id {
+            s.tabs[i].history_id = 0
+            let result = message.get_view("result") ?? return false
+            let at = int_prop(result, "currentIndex").to_i64() + s.tabs[i].history_step
+            if at < 0 { return false }
+            let entries = result.get_view("entries") ?? return false
+            let entry = entries.at_view(at.to_u64()) ?? return false
+            let entry_id = int_prop(entry, "id")
+            if i == s.selected { s.panel = .Page; s.editing = false }
+            navigation_command(mut e, mut s.tabs[i], "Page.navigateToHistoryEntry", "{\"entryId\":$entry_id}")
+            return i == s.selected
+        }
         if id != s.tabs[i].navigate_id && id != s.tabs[i].command_id { return false }
         let result = message.get_view("result") ?? empty
         let error_text = str_prop(result, "errorText")
@@ -283,6 +312,7 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.
         "Network.requestWillBeSent" => {
             if !main_frame || str_prop(params, "type") != "Document" { return false }
             s.tabs[i].request_id = str_prop(params, "requestId")
+            return false
         }
         "Network.loadingFailed" => {
             if s.tabs[i].request_id == "" || str_prop(params, "requestId") != s.tabs[i].request_id { return false }
@@ -295,6 +325,7 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.
             s.tabs[i].loading = false
         }
         "Page.screencastFrame" => {
+            if i != s.selected || !(s.panel is .Page) || session != e.cast_session { return false }
             let bytes = std.enc.base64_decode_vec(str_prop(params, "data"), .Standard) ?? return false
             let picture = image.decode(bytes.view_of(), image.Caps {}) ?? return false
             let image = sh.replace_image(s.tabs[i].image, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
@@ -330,20 +361,14 @@ fn open_url(mut e: Engine, mut s: State, mut sh: ui.Window, url: str) needs { ui
 
 fn go_history(mut e: Engine, mut s: State, step: i64) {
     if s.tabs.is_empty() || s.tabs[s.selected].crashed || e.dead { return }
-    let reply = e.request("Page.getNavigationHistory", "{}", s.tabs[s.selected].session) ?? return
-    let result = reply.get_view("result") ?? return
-    let at = int_prop(result, "currentIndex").to_i64() + step
-    if at < 0 { return }
-    let entries = result.get_view("entries") ?? return
-    let entry = entries.at_view(at.to_u64()) ?? return
-    let id = int_prop(entry, "id")
-    s.panel = .Page
-    s.editing = false
-    navigation_command(mut e, mut s.tabs[s.selected], "Page.navigateToHistoryEntry", "{\"entryId\":$id}")
+    s.tabs[s.selected].history_step = step
+    s.tabs[s.selected].history_id = e.send("Page.getNavigationHistory", "{}", s.tabs[s.selected].session)
 }
 
 fn handle(mut e: Engine, mut s: State, mut sh: ui.Window, message: Msg) needs { ui.WindowHost, std.sys.Fs } {
+    if !(message is .ToggleMenu | .Input(_)) { s.menu_open = false }
     match message {
+        .ToggleMenu => s.menu_open = !s.menu_open
         .NewTab => if !e.dead && s.tabs.len() < MAX_TABS {
             if create_tab(mut e, s) is .Some(tab) {
                 s.tabs.push(move tab)
@@ -399,7 +424,7 @@ fn handle(mut e: Engine, mut s: State, mut sh: ui.Window, message: Msg) needs { 
         .History(step) => go_history(mut e, mut s, step)
         .Input(event) => if !s.tabs.is_empty() && s.panel is .Page { input(mut e, mut s.tabs[s.selected], event) }
         .Show(panel) => {
-            s.panel = move panel
+            s.panel = panel
             s.notice = ""
         }
         .Bookmark => if !s.tabs.is_empty() {
@@ -467,15 +492,15 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
     let e = Engine.open(dir) ?? { sh.close(); return 3 }
     let s = State { profile: move profile }
     restore(mut e, mut s)
+    update_cast(mut e, s)
     let w = ui.Scene.open<Msg>(2048, 1100.0, 780.0)
     let ev = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let text = ui.OutlineText { advance: 8.5 }
     while true {
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
         if !sh.poll_inputs_with(12, mut into, mut w, mut s, text, draw, on) { break }
-        // Root padding, the three chrome rows, and the three gaps above the viewport.
-        let width = std.f32.max(1.0, w.slab.v.vw - 16.0).to_u32()
-        let height = std.f32.max(1.0, w.slab.v.vh - 138.0).to_u32()
+        let width = std.f32.max(1.0, w.slab.v.vw).to_u32()
+        let height = std.f32.max(1.0, w.slab.v.vh - TAB_STRIP_HEIGHT - TOOLBAR_HEIGHT).to_u32()
         if width != s.width || height != s.height {
             s.width = width
             s.height = height
@@ -500,12 +525,16 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
             } else {
                 handle(mut e, mut s, mut sh, message)
             }
-            w.invalidate()
+            if !(message is .Input(_)) { w.invalidate() }
         }
-        for _ in 0..32u64 {
+        update_cast(mut e, s)
+        let drain_until = std.perf.now_ns() + 4_000_000
+        for _ in 0..64u64 {
+            if std.perf.now_ns() >= drain_until { break }
             let message = e.receive(0) ?? break
             if process_message(mut e, mut s, mut sh, message) { w.invalidate() }
         }
+        update_cast(mut e, s)
         if e.dead != s.offline {
             s.offline = e.dead
             w.invalidate()

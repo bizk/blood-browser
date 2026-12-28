@@ -9,6 +9,101 @@ fn button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, disabled: bo
     ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { size: .Sm, disabled }, .Light, move msg)
 }
 
+const TAB_STRIP_HEIGHT: f32 = 42.0
+const TOOLBAR_HEIGHT: f32 = 48.0
+
+enum Icon { Back, Forward, Previous, Next, Reload, Close, Plus, Search, Site, Star, Saved, Menu, Extensions, Loading }
+
+fn icon_line(mut c: ui.canvas.Ctx, pen: ui.canvas.StrokeStyle, x1: f32, y1: f32, x2: f32, y2: f32) {
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), pen)
+}
+
+fn glyph(mut v: ui.View<Msg>, icon: Icon, ink: ui.Color) {
+    v.canvas_static("icon", ui.Size { w: 20.0, h: 20.0 }, |mut c| {
+        let pen = ui.canvas.StrokeStyle { ink, width: 1.65, caps: ui.CAP_ROUND }
+        let center = ui.canvas.Pt.new(10.0, 10.0)
+        match icon {
+            .Back | .Forward | .Previous | .Next => {
+                let left = icon is .Back | .Previous
+                let shaft = icon is .Back | .Forward
+                let tip = if left { 5.0 } else { 15.0 }
+                icon_line(mut c, pen, 10.0, 5.0, tip, 10.0)
+                icon_line(mut c, pen, tip, 10.0, 10.0, 15.0)
+                if shaft { icon_line(mut c, pen, 5.0, 10.0, 15.0, 10.0) }
+            }
+            .Reload => {
+                c.arc(center, 5.6, -0.6, 4.88, pen)
+                icon_line(mut c, pen, 15.6, 4.0, 15.6, 8.0)
+                icon_line(mut c, pen, 15.6, 8.0, 11.6, 8.0)
+            }
+            .Close => {
+                icon_line(mut c, pen, 6.0, 6.0, 14.0, 14.0)
+                icon_line(mut c, pen, 14.0, 6.0, 6.0, 14.0)
+            }
+            .Plus => {
+                icon_line(mut c, pen, 4.5, 10.0, 15.5, 10.0)
+                icon_line(mut c, pen, 10.0, 4.5, 10.0, 15.5)
+            }
+            .Search => {
+                c.arc(ui.canvas.Pt.new(8.6, 8.5), 4.3, 0.0, 6.2832, pen)
+                icon_line(mut c, pen, 11.7, 11.7, 15.6, 15.6)
+            }
+            .Site => {
+                c.arc(center, 5.4, 0.0, 6.2832, pen)
+                icon_line(mut c, pen, 5.0, 10.0, 15.0, 10.0)
+                c.quad_bezier(ui.canvas.Pt.new(10.0, 4.6), ui.canvas.Pt.new(4.0, 10.0), ui.canvas.Pt.new(10.0, 15.4), pen)
+                c.quad_bezier(ui.canvas.Pt.new(10.0, 4.6), ui.canvas.Pt.new(16.0, 10.0), ui.canvas.Pt.new(10.0, 15.4), pen)
+            }
+            .Star | .Saved => {
+                let points: [(f32, f32); 10] = [(10.0, 3.4), (12.0, 7.7), (16.8, 8.2), (13.3, 11.6), (14.2, 16.4),
+                    (10.0, 14.0), (5.8, 16.4), (6.7, 11.6), (3.2, 8.2), (8.0, 7.7)]
+                for i in 0..10u64 {
+                    let (x, y) = points[i]
+                    let (nx, ny) = points[(i + 1) % 10]
+                    icon_line(mut c, pen, x, y, nx, ny)
+                    if icon is .Saved { c.tri_solid(center, ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(nx, ny), ink, 0u32) }
+                }
+            }
+            .Menu => {
+                for y in [5.0f32, 10.0, 15.0] {
+                    c.arc(ui.canvas.Pt.new(10.0, y), 0.7, 0.0, 6.2832, pen)
+                }
+            }
+            .Extensions => {
+                let points: [(f32, f32); 16] = [(4.6, 6.7), (8.0, 6.7), (8.0, 4.5), (9.3, 3.3), (10.7, 3.3), (12.0, 4.5),
+                    (12.0, 6.7), (15.4, 6.7), (15.4, 9.5), (13.7, 9.5), (12.5, 10.7), (12.5, 12.0),
+                    (13.7, 13.2), (15.4, 13.2), (15.4, 16.2), (4.6, 16.2)]
+                for i in 0..16u64 {
+                    let (x, y) = points[i]
+                    let (nx, ny) = points[(i + 1) % 16]
+                    icon_line(mut c, pen, x, y, nx, ny)
+                }
+            }
+            .Loading => c.arc(center, 5.2, -1.57, 3.3, pen)
+        }
+    })
+    v.decorative()
+}
+
+fn icon_button(mut v: ui.View<Msg>, key: str, label: str, icon: Icon, move msg: Msg, disabled: bool = false, side: f32 = 32.0) {
+    let size: ui.Sizing = .Fixed { pt: side }
+    let ink = ui.Color.from_rgb(if disabled { 0xa3a7b1 } else if icon is .Saved { 0xa22045 } else { 0x414550 }, 1.0)
+    v.stack(key, ui.Box { w: size, h: size }) { mut v =>
+        if !disabled {
+            let hit = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(0x333b50, 0.10))
+                pressed_bg: .Some(ui.Color.from_rgb(0x333b50, 0.17)), radius: side * 0.5
+                font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+                focus_for: v.scope_id().child("action")
+            })
+            v.button_box("action", label, .Fill, .Fill, hit, move msg)
+        }
+        v.col("glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            glyph(mut v, icon, ink)
+        }
+    }
+}
+
 fn short_label(value: str, limit: u64) -> str {
     if value.len() <= limit { return value.clone() }
     let end = std.text.floor_char_boundary(value, limit)
@@ -41,7 +136,7 @@ fn shortcuts(mut v: ui.View<Msg>, address: ui.Id, local: bool, loading: bool) {
 }
 
 fn library(mut v: ui.View<Msg>, s: State) {
-    v.scroll("library", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+    v.scroll("library", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
         match s.panel {
             .Extensions => {
                 v.label("Extensions · Unpacked Manifest V3")
@@ -92,75 +187,133 @@ fn library(mut v: ui.View<Msg>, s: State) {
     }
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let theme = ui.Theme.light()
-    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(8.0) })
-    let address = v.scope_id().child("root").child("toolbar").child("address")
-    let loading = !s.offline && !s.tabs.is_empty() && s.tabs[s.selected].loading
-    shortcuts(mut v, address, false, loading)
-    v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
-        v.row("tabs", ui.Box { h: .Fixed { pt: 38.0 }, gap: 4.0, align: .Center }) { mut v =>
-            let count = 1 + s.width.to_u64().saturating_sub(320) / 130
-            let first = minimum(s.selected, s.tabs.len().saturating_sub(count))
-            let first = if s.selected < count { 0 } else { first }
-            button(mut v, "previous", "‹", .Cycle(-1), s.tabs.len() <= 1)
-            for i in first..minimum(s.tabs.len(), first + count) {
-                let tab = s.tabs[i]
-                let label = if tab.title != "" { tab.title.clone() }
-                    else if tab.url == NEW_TAB { "New tab" }
-                    else { tab.url.clone() }
-                let key = tab.target.clone()
-                ui.kit.button(mut v, key, short_label(label, 10), ui.kit.ButtonStyle {
-                    size: .Sm, kind: if i == s.selected { .Primary } else { .Secondary }
-                }, .Light, .Select(i))
-                button(mut v, "close-$key", "×", .Close(i))
+fn tab_strip(mut v: ui.View<Msg>, s: State) {
+    let strip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xe1e5ee, 1.0)) })
+    v.row("tabs", ui.Box { h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 2.0, style: strip,
+        pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, specified: true }, align: .Center }) { mut v =>
+        let available = s.width.to_u64().saturating_sub(52)
+        let overflow = s.tabs.len() > available / 108
+        let available = if overflow { available.saturating_sub(56) } else { available }
+        let count = minimum(s.tabs.len(), std.num.max(1u64, available / 108))
+        let first = if s.selected < count { 0 } else { minimum(s.selected, s.tabs.len().saturating_sub(count)) }
+        let width = minimum(210, std.num.max(80u64, available / std.num.max(1u64, count) - 2))
+        if overflow { icon_button(mut v, "previous", "Previous tab", .Previous, .Cycle(-1), s.tabs.len() <= 1, 26.0) }
+        for i in first..minimum(s.tabs.len(), first + count) {
+            let tab = s.tabs[i]
+            let active = i == s.selected
+            let label = if tab.title != "" { tab.title.clone() }
+                else if tab.url == NEW_TAB { "New tab" }
+                else { tab.url.clone() }
+            let label = short_label(label, (width - 51) / 8)
+            let surface = ui.Color.from_rgb(if active { 0xfcfcfe } else { 0xe1e5ee }, 1.0)
+            let tab_style = v.style(ui.Style {
+                bg: .Some(surface), radii: .Some(ui.CornerRadii.new(11.0, 11.0, 0.0, 0.0))
+            })
+            v.row(tab.target, ui.Box { w: .Fixed { pt: width.to_f32() }, h: .Fill, style: tab_style,
+                align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.stack("select", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    let title_style = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(0x333b50, 0.08))
+                        radius: 7.0, font: ui.Font.sized(13.0, 0u8), text_align: .Some(.Left), text_trim: .Cap
+                        pad: ui.Insets { left: 24.0, right: 2.0 }
+                        focus_for: v.scope_id().child("title")
+                    })
+                    v.button_box("title", label, .Fill, .Fill, title_style, .Select(i))
+                    v.col("leading", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        glyph(mut v, if tab.loading { .Loading } else { .Site }, ui.Color.from_rgb(if active { 0xa22045 } else { 0x606674 }, 1.0))
+                    }
+                }
+                icon_button(mut v, "close", "Close tab", .Close, .Close(i), false, 24.0)
             }
-            button(mut v, "next", "›", .Cycle(1), s.tabs.len() <= 1)
-            button(mut v, "new", "+", .NewTab, s.offline || s.tabs.len() >= MAX_TABS)
-            button(mut v, "move-left", "←", .Reorder(-1), s.selected == 0)
-            button(mut v, "move-right", "→", .Reorder(1), s.selected + 1 >= s.tabs.len())
         }
-        let tab = if s.tabs.is_empty() { Tab { target: "", session: "" } } else { s.tabs[s.selected].clone() }
-        v.row("toolbar", ui.Box { h: .Fixed { pt: 42.0 }, gap: 6.0, align: .Center }) { mut v =>
-            button(mut v, "back", "Back", .History(-1), s.offline)
-            button(mut v, "forward", "Forward", .History(1), s.offline)
-            if tab.loading && !s.offline { button(mut v, "stop", "Stop", .Stop) }
-            else { button(mut v, "reload", "Reload", .Reload, s.offline) }
-            v.text_field("address", "Search DuckDuckGo or enter a URL", s.address, ui.FieldSpec {}, edit)
-            v.on_key(.Enter, ui.Mods {}, .Go)
-            button(mut v, "go", "Go", .Go, s.offline)
-            let saved = s.profile.bookmarks.any({ visit => visit.url == tab.url })
-            button(mut v, "star", if saved { "★" } else { "☆" }, .Bookmark, !saved_url(tab.url))
-            button(mut v, "bookmarks", "Bookmarks", .Show(.Bookmarks))
-            button(mut v, "history", "History", .Show(.History))
-            button(mut v, "extensions", "Extensions", .Show(.Extensions))
+        if overflow { icon_button(mut v, "next", "Next tab", .Next, .Cycle(1), s.tabs.len() <= 1, 26.0) }
+        icon_button(mut v, "new", "New tab", .Plus, .NewTab, s.offline || s.tabs.len() >= MAX_TABS)
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xfcfcfe, 1.0)) })
+    let address = v.scope_id().child("root").child("toolbar").child("omnibox").child("address")
+    let tab = if s.tabs.is_empty() { Tab { target: "", session: "" } } else { s.tabs[s.selected].clone() }
+    let loading = !s.offline && tab.loading
+    shortcuts(mut v, address, false, loading && !s.menu_open)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        tab_strip(mut v, s)
+        let toolbar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xfcfcfe, 1.0)),
+            border: .Some(ui.Color.from_rgb(0xe4e7ef, 1.0)), border_w: 1.0, pad: ui.Insets.xy(8.0, 0.0) })
+        v.row("toolbar", ui.Box { h: .Fixed { pt: TOOLBAR_HEIGHT }, gap: 3.0, align: .Center, style: toolbar }) { mut v =>
+            let unavailable = s.offline || tab.crashed || s.tabs.is_empty()
+            icon_button(mut v, "back", "Back", .Back, .History(-1), unavailable)
+            icon_button(mut v, "forward", "Forward", .Forward, .History(1), unavailable)
+            if loading { icon_button(mut v, "stop", "Stop loading", .Close, .Stop) }
+            else { icon_button(mut v, "reload", "Reload", .Reload, .Reload, s.offline || s.tabs.is_empty()) }
+            let omnibox = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xeff1f7, 1.0)), radius: 18.0, pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("omnibox", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, style: omnibox, align: .Center }) { mut v =>
+                glyph(mut v, .Search, ui.Color.from_rgb(0x626773, 1.0))
+                let field = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear())
+                    font: ui.Font.sized(14.0, 0u8), pad: ui.Insets { left: 6.0, right: 6.0, top: 6.0 }
+                    focus_for: address
+                })
+                v.text_field("address", "Search DuckDuckGo or enter a URL", s.address, ui.FieldSpec { style: field }, edit)
+                v.on_key(.Enter, ui.Mods {}, .Go)
+                if s.editing && s.address.value != "" {
+                    icon_button(mut v, "go", "Go to address", .Forward, .Go, s.offline, 28.0)
+                }
+                let saved = s.profile.bookmarks.any({ visit => visit.url == tab.url })
+                icon_button(mut v, "bookmark", if saved { "Remove bookmark" } else { "Bookmark this page" },
+                    if saved { .Saved } else { .Star }, .Bookmark, !saved_url(tab.url), 28.0)
+            }
+            icon_button(mut v, "extensions", "Extensions", .Extensions, .Show(.Extensions))
+            icon_button(mut v, "menu", "Browser menu", .Menu, .ToggleMenu)
         }
-        v.row("status", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
-            if !(s.panel is .Page) { button(mut v, "page", "Return to page", .Show(.Page)) }
-            if s.offline { button(mut v, "restart", "Restart engine", .Restart) }
+        v.stack("content", ui.Box.fill()) { mut v =>
+            if !(s.panel is .Page) { library(mut v, s) }
+            else if tab.crashed {
+                v.col("crashed", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                    v.label("This tab stopped working.")
+                    button(mut v, "reload", "Reload page", .Reload, s.offline)
+                }
+            } else if tab.url == NEW_TAB && (!tab.loading || tab.image.is_none()) {
+                v.col("new-tab-page", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 20.0 }) { mut v =>
+                    let brand = v.style(ui.Style { font: ui.Font.sized(42.0, ui.FACE_MEDIUM),
+                        color: .Some(ui.Color.from_rgb(0x9e2043, 1.0)), text_trim: .Cap, text_align: .Some(.Center) })
+                    v.text_box("brand", "Blood Browser", .Hug, .Fixed { pt: 56.0 }, brand)
+                    let search = v.style(ui.Style { font: ui.Font.sized(15.0, 0u8), radius: 23.0, text_trim: .Cap, text_align: .Some(.Center),
+                        bg: .Some(ui.Color.from_rgb(0xeff1f7, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0xe3e7f1, 1.0)),
+                        pad: ui.Insets.xy(24.0, 0.0) })
+                    v.button_box("search", "Search DuckDuckGo or enter a URL", .Hug, .Fixed { pt: 46.0 }, search, .FocusAddress(address))
+                }
+            } else if !tab.image.is_none() {
+                v.image("page", ui.Size { w: s.width.to_f32(), h: s.height.to_f32() }, tab.image)
+                v.on_input(page_input)
+                shortcuts(mut v, address, true, loading && !s.menu_open)
+            }
             let message = if s.offline { "The browser engine disconnected." }
                 else if tab.error != "" && s.panel is .Page { tab.error.clone() }
-                else if s.notice != "" { s.notice.clone() }
-                else if tab.loading { "Loading…" }
-                else { "" }
-            if message != "" { v.label(short_label(message, 110)) }
-        }
-        if !(s.panel is .Page) { library(mut v, s) }
-        else if tab.crashed {
-            v.label("This tab stopped working. Reload to reopen it.")
-        } else if tab.url == NEW_TAB && !tab.loading {
-            v.col("new-tab-page", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
-                v.label("Blood Browser")
-                button(mut v, "search", "Search DuckDuckGo or enter a URL", .FocusAddress(address))
-                v.row("links", ui.Box.row(8.0)) { mut v =>
-                    button(mut v, "saved", "Bookmarks", .Show(.Bookmarks))
-                    button(mut v, "recent", "History", .Show(.History))
+                else { s.notice.clone() }
+            if message != "" || !(s.panel is .Page) {
+                let notice = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xeff1f7, 1.0)),
+                    radius: 10.0, pad: ui.Insets.xy(10.0, 6.0) })
+                v.col("notice-area", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(10.0) }) { mut v =>
+                    v.row("notice", ui.Box { w: .Hug, gap: 8.0, align: .Center, style: notice }) { mut v =>
+                        if !(s.panel is .Page) { button(mut v, "page", "Return to page", .Show(.Page)) }
+                        if s.offline { button(mut v, "restart", "Restart engine", .Restart) }
+                        if message != "" { v.label(short_label(message, 96)) }
+                    }
                 }
             }
-        } else if !tab.image.is_none() {
-            v.image("page", ui.Size { w: s.width.to_f32(), h: s.height.to_f32() }, tab.image)
-            v.on_input(page_input)
-            shortcuts(mut v, address, true, loading)
+            ui.kit.popover(mut v, "menu", s.menu_open, .Light, ui.kit.PopoverConfig {
+                width: 194.0, side: .Right, pad: 6.0, radius: 12.0
+            }, .ToggleMenu) { mut v =>
+                let item = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 6.0,
+                    hover_bg: .Some(ui.Color.from_rgb(0xeff1f7, 1.0)), text_align: .Some(.Left), text_trim: .Cap, pad: ui.Insets.xy(10.0, 0.0) })
+                let height: ui.Sizing = .Fixed { pt: 32.0 }
+                v.button_box("bookmarks", "Bookmarks", .Fill, height, item, .Show(.Bookmarks))
+                v.button_box("history", "History", .Fill, height, item, .Show(.History))
+                if s.selected > 0 { v.button_box("left", "Move tab left", .Fill, height, item, .Reorder(-1)) }
+                if s.selected + 1 < s.tabs.len() { v.button_box("right", "Move tab right", .Fill, height, item, .Reorder(1)) }
+            }
         }
     }
 }

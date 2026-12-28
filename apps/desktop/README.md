@@ -3,8 +3,8 @@
 The desktop browser uses Blood's native UI library and the Blood Browser engine.
 Each tab has its own page, navigation history, and live viewport. Use the
 address bar to enter a URL or search DuckDuckGo. The toolbar provides back,
-forward, reload, and stop. The arrows to the right of the new tab button move
-the selected tab left or right.
+forward, reload, and stop. Use the three-dot menu to reorder the selected tab
+or open Bookmarks or History.
 
 | Shortcut | Action |
 |---|---|
@@ -28,8 +28,9 @@ directory to use a separate profile.
 
 ## Extensions
 
-Open **Extensions**, enter the absolute path to an unpacked Chrome Manifest V3
-extension folder containing `manifest.json`, then choose **Load unpacked**.
+Select the puzzle-piece button to open **Extensions**. Enter the absolute path
+to an unpacked Chrome Manifest V3 extension folder containing `manifest.json`,
+then choose **Load unpacked**.
 Select an installed extension's name to run its action. If it has a popup,
 Blood opens it in a tab. Use **Remove** to uninstall it. Installed extensions
 are loaded again from their original directories on startup.

@@ -4,9 +4,11 @@ namespace desktop
 struct Engine {
     child: std.sys.IoChild
     incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
     scanned: u64 = 0
     deferred: Vec<std.json.Value> = []
     sequence: u64 = 0
+    cast_session: str = ""
     dead: bool = false
 }
 
@@ -47,26 +49,44 @@ fn Engine.send(mut e: Engine, method: str, params: str, session: str) -> u64 {
 }
 
 fn Engine.read_frame(mut e: Engine, timeout: u64) -> Option<std.json.Value> {
-    if e.scanned == e.incoming.len() {
-        let nread = try { e.child.read_stdout_within(mut e.incoming, timeout)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if !(kind is .TimedOut) { e.dead = true }
-                return .None
+    // A frame can span many OS reads. Drain ready chunks in the same UI tick.
+    for chunk in 0..16u64 {
+        if e.scanned == e.incoming.len() {
+            if e.start == e.scanned {
+                e.incoming.clear()
+                e.start = 0
+                e.scanned = 0
             }
+            let wait = if chunk == 0 { timeout } else { 0 }
+            let nread = try { e.child.read_stdout_within(mut e.incoming, wait)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .TimedOut) { e.dead = true }
+                    return .None
+                }
+            }
+            if nread == 0 { e.dead = true; return .None }
         }
-        if nread == 0 { e.dead = true; return .None }
+        let n = e.incoming.len()
+        let i = std.bytes.find_byte(e.incoming.view_of(), e.scanned, n, 0u8)
+        if i < n {
+            let value: Option<std.json.Value> = try {
+                .Some(std.json.Value.parse_bytes(e.incoming.view_range(e.start, i))?)
+            } catch { std.json.Bad { .. } => .None }
+            e.start = i + 1
+            e.scanned = e.start
+            // Compact only at message boundaries, keeping a tail that shares a pipe read.
+            if e.start == n { e.incoming.clear(); e.start = 0; e.scanned = 0 }
+            else if e.start >= 65_536 {
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(e.incoming.view_range(e.start, n))
+                e.incoming = move rest
+                e.start = 0
+                e.scanned = 0
+            }
+            return move value
+        }
+        e.scanned = n
     }
-    let n = e.incoming.len()
-    for i in e.scanned..n {
-        if e.incoming.view_of()[i] != 0 { continue }
-        let value: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(e.incoming.view_range(0, i))?) } catch { std.json.Bad { .. } => .None }
-        let rest = std.bytes.Bytes.new()
-        rest.push_bytes(e.incoming.view_range(i + 1, n))
-        e.incoming = move rest
-        e.scanned = 0
-        return move value
-    }
-    e.scanned = n
     .None
 }
 

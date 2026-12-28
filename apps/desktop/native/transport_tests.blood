@@ -35,6 +35,31 @@ test "persistent pipe can render a page" {
     }
 }
 
+test "pipe reads a large message and preserves the following packet" {
+    provide { std.sys.SystemProcess } {
+        let command = std.sys.command("sh")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, "printf '{\"data\":\"%0100000d\"}\\000{\"id\":2}\\000' 0")
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Inherit
+        let child = std.sys.spawn_io(command, options) ?? fail std.NotFound {}
+        let engine = Engine { child: move child }
+        defer { std.sys.IoChild.abort(move engine.child) }
+
+        let first: Option<std.json.Value> = .None
+        for _ in 0..40u64 {
+            if engine.receive(100_000_000) is .Some(message) {
+                first = .Some(move message)
+                break
+            }
+        }
+        let payload = first ?? fail std.NotFound {}
+        assert str_prop(payload, "data").len() == 100_000
+        let next = engine.receive(100_000_000) ?? fail std.NotFound {}
+        assert int_prop(next, "id") == 2
+    }
+}
+
 test "address field distinguishes destinations from search text" {
     assert address_url(" localhost:8080/page ") == "http://localhost:8080/page"
     assert address_url("example.org/page") == "https://example.org/page"
