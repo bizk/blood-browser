@@ -1,7 +1,7 @@
 namespace desktop
 
 test "persistent pipe can render a page" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.Host } {
         let engine = Engine.open() ?? fail std.NotFound {}
         defer { engine.close() }
         let created = engine.request("Target.createTarget", "{\"url\":\"about:blank\"}", "") ?? fail std.NotFound {}
@@ -32,11 +32,46 @@ test "persistent pipe can render a page" {
         assert committed
         assert picture.w > 0 && picture.h > 0
         assert picture.pixels.len() == picture.w.to_u64() * picture.h.to_u64() * 4
+
+        engine.cast_session = session.clone()
+        assert engine.start_frame_buffer()
+        let frame = receive_viewport(mut engine, session, 2_000_000_000) ?? fail std.NotFound {}
+        let buffer = int_prop(frame, "sharedBuffer")
+        let seq = int_prop(frame, "sessionId")
+        let width = int_prop(frame, "width")
+        let height = int_prop(frame, "height")
+        assert buffer == engine.frame_buffer && seq == 1
+        assert width == picture.w.to_u64() && height == picture.h.to_u64()
+        assert engine.read_pixels(width, height)
+        assert std.bytes.eq(engine.pixels.view_of(), picture.pixels.view_of())
+        assert !std.sys.Fs.exists("${engine.frame_dir}/$buffer.rgba")?
+
+        let resized = engine.request("Emulation.setDeviceMetricsOverride",
+            "{\"width\":320,\"height\":240,\"deviceScaleFactor\":1,\"mobile\":false}", session) ?? fail std.NotFound {}
+        assert resized.get_view("result").is_some()
+        // An acknowledgement from an earlier buffer cannot release this frame.
+        let _ = engine.send("Page.screencastFrameAck", "{\"sharedBuffer\":${buffer - 1},\"sessionId\":$seq}", session)
+        assert receive_viewport(mut engine, session, 120_000_000).is_none()
+        let _ = engine.send("Page.screencastFrameAck", "{\"sharedBuffer\":$buffer,\"sessionId\":$seq}", session)
+        let next = receive_viewport(mut engine, session, 2_000_000_000) ?? fail std.NotFound {}
+        assert int_prop(next, "sessionId") == seq + 1
+        assert int_prop(next, "width") == 320 && int_prop(next, "height") == 240
     }
 }
 
+fn receive_viewport(mut engine: Engine, session: str, timeout: u64) -> Option<std.json.Value> {
+    let until = std.perf.now_ns() + timeout
+    while std.perf.now_ns() < until {
+        let event = engine.receive(5_000_000) ?? continue
+        if str_prop(event, "method") == "Blood.viewportFrame" && str_prop(event, "sessionId") == session {
+            return .Some((event.get_view("params") ?? return .None).to_owned())
+        }
+    }
+    .None
+}
+
 test "pipe reads a large message and preserves the following packet" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.Host } {
         let command = std.sys.command("sh")
         std.sys.arg(mut command, "-c")
         std.sys.arg(mut command, "printf '{\"data\":\"%0100000d\"}\\000{\"id\":2}\\000' 0")
@@ -44,7 +79,7 @@ test "pipe reads a large message and preserves the following packet" {
         options.stderr = .Inherit
         let child = std.sys.spawn_io(command, options) ?? fail std.NotFound {}
         let engine = Engine { child: move child }
-        defer { std.sys.IoChild.abort(move engine.child) }
+        defer { engine.dead = true; engine.close() }
 
         let first: Option<std.json.Value> = .None
         for _ in 0..40u64 {

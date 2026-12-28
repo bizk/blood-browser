@@ -86,16 +86,15 @@ fn attach(mut e: Engine, s: State, target: str, url: str) -> Option<Tab> {
     .Some(Tab { target: target.clone(), session, frame_id: str_prop(frame, "id"), url: url.clone() })
 }
 
-fn update_cast(mut e: Engine, s: State) {
+fn update_cast(mut e: Engine, s: State) needs { std.sys.Fs } {
     let session = if !e.dead && s.panel is .Page && !s.tabs.is_empty() && !s.tabs[s.selected].crashed {
         s.tabs[s.selected].session
     } else { "" }
     if session == e.cast_session { return }
     if e.cast_session != "" { let _ = e.send("Page.stopScreencast", "{}", e.cast_session) }
+    e.clear_frame_buffer()
     e.cast_session = session.clone()
-    if session != "" {
-        let _ = e.send("Page.startScreencast", "{\"format\":\"png\",\"maxFramesInFlight\":1}", session)
-    }
+    if session != "" && !e.start_frame_buffer() { e.start_png_cast() }
 }
 
 fn close_target(mut e: Engine, target: str) {
@@ -221,9 +220,10 @@ fn popup(mut e: Engine, mut s: State, target: str, url: str) {
     }
 }
 
-fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.json.Value) -> bool needs { ui.WindowHost } {
+fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.json.Value) -> bool needs { ui.WindowHost, std.sys.Fs } {
     let method = str_prop(message, "method")
     let session = str_prop(message, "sessionId")
+    let id = int_prop(message, "id")
     let empty = std.json.Value.Null
     let params = message.get_view("params") ?? empty
     if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
@@ -253,12 +253,19 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.
         return true
     }
     if session == "" { return false }
+    if id != 0 && id == e.frame_request && session == e.cast_session {
+        e.frame_request = 0
+        if message.get_view("result").is_none() {
+            e.shared_frames = false
+            e.start_png_cast()
+        }
+        return false
+    }
     if method == "Page.screencastFrame" {
         let seq = int_prop(params, "sessionId")
         let _ = e.send("Page.screencastFrameAck", "{\"sessionId\":$seq}", session)
     }
     let i = s.tabs.find_index({ tab => tab.session == session }) ?? return false
-    let id = int_prop(message, "id")
     if id != 0 {
         if id == s.tabs[i].history_id {
             s.tabs[i].history_id = 0
@@ -324,8 +331,29 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.
             s.tabs[i].crashed = true
             s.tabs[i].loading = false
         }
+        "Blood.viewportError" => {
+            if session == e.cast_session && e.frame_buffer != 0 && int_prop(params, "sharedBuffer") == e.frame_buffer {
+                e.shared_frames = false
+                e.start_png_cast()
+            }
+            return false
+        }
+        "Blood.viewportFrame" => {
+            let buffer = int_prop(params, "sharedBuffer")
+            if session != e.cast_session || buffer == 0 || buffer != e.frame_buffer { return false }
+            let seq = int_prop(params, "sessionId")
+            let width = int_prop(params, "width")
+            let height = int_prop(params, "height")
+            let uploaded = if i == s.selected && s.panel is .Page && e.read_pixels(width, height) {
+                let texture = sh.replace_image(s.tabs[i].image, e.pixels.view_of(), width, height)
+                if !texture.is_none() { s.tabs[i].image = texture }
+                !texture.is_none()
+            } else { false }
+            let _ = e.send("Page.screencastFrameAck", "{\"sessionId\":$seq,\"sharedBuffer\":$buffer}", session)
+            return uploaded
+        }
         "Page.screencastFrame" => {
-            if i != s.selected || !(s.panel is .Page) || session != e.cast_session { return false }
+            if i != s.selected || !(s.panel is .Page) || session != e.cast_session || e.frame_buffer != 0 { return false }
             let bytes = std.enc.base64_decode_vec(str_prop(params, "data"), .Standard) ?? return false
             let picture = image.decode(bytes.view_of(), image.Caps {}) ?? return false
             let image = sh.replace_image(s.tabs[i].image, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
@@ -486,7 +514,7 @@ fn handle(mut e: Engine, mut s: State, mut sh: ui.Window, message: Msg) needs { 
     }
 }
 
-fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let sh = ui.Window.open(1100.0, 780.0, "Blood Browser", .Light, .Standard {})
     if !sh.is_open() { return 2 }
     let e = Engine.open(dir) ?? { sh.close(); return 3 }

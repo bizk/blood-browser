@@ -1,7 +1,9 @@
 /// A private CDP pipe to a locally launched Blood Browser process.
 namespace desktop
 
-struct Engine {
+const FRAME_EDGE: u64 = 4096
+
+linear struct Engine {
     child: std.sys.IoChild
     incoming: std.bytes.Bytes = std.bytes.Bytes.new()
     start: u64 = 0
@@ -9,26 +11,95 @@ struct Engine {
     deferred: Vec<std.json.Value> = []
     sequence: u64 = 0
     cast_session: str = ""
+    frame_dir: str = ""
+    frame_buffer: u64 = 0
+    frame_request: u64 = 0
+    frame_map: std.SharedReadMap = std.SharedReadMap.empty()
+    pixels: std.bytes.Bytes = std.bytes.Bytes.new()
+    shared_frames: bool = true
     dead: bool = false
 }
 
-fn Engine.open(profile: str = "") -> Option<Engine> needs { std.sys.Process } {
+fn Engine.open(profile: str = "") -> Option<Engine> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let dir = for parent in [runtime, "/tmp"] {
+        if !parent.starts_with("/") { continue }
+        let (pid, nonce) = std.sys.Fs.temp_seed("blood-viewport")
+        let path = "$parent/.blood-viewport-$pid-$nonce"
+        if (try std.sys.Fs.create_dir_mode(path, 448)).is_ok() { break path }
+    } else {
+        ""
+    }
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, "exec 3<&0 4>&1; exec env -u BLOOD_BROWSER_TOKEN blood-browser --remote-debugging-pipe --no-startup-window --enable-automation \"$$@\"")
     std.sys.arg(mut cmd, "blood-desktop")
     if profile != "" { std.sys.arg(mut cmd, "--user-data-dir=$profile/engine") }
+    if dir != "" { std.sys.arg(mut cmd, "--desktop-frame-dir=$dir") }
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Inherit
-    let child = std.sys.spawn_io(cmd, options) ?? return .None
-    .Some(Engine { child: move child })
+    let child = std.sys.spawn_io(cmd, options) ?? {
+        if dir != "" { let _ = try std.sys.Fs.remove(dir) }
+        return .None
+    }
+    .Some(Engine { child: move child, frame_dir: dir })
 }
 
-fn Engine.close(move e: Engine) needs { std.sys.Process } {
+fn Engine.close(move e: Engine) needs { std.sys.Process, std.sys.Fs } {
     if !e.dead { let _ = e.send("Browser.close", "{}", "") }
-    e.child.close_stdin()
-    let _ = try e.child.wait_within(1_000_000_000)
-    std.sys.IoChild.abort(move e.child)
+    let Engine { child, frame_dir, frame_buffer, frame_map, .. } = move e
+    let _ = try std.SharedReadMap.close(move frame_map)
+    if frame_buffer != 0 { let _ = try std.sys.Fs.remove("$frame_dir/$frame_buffer.rgba") }
+    if frame_dir != "" { let _ = try std.sys.Fs.remove(frame_dir) }
+    child.close_stdin()
+    let _ = try child.wait_within(1_000_000_000)
+    std.sys.IoChild.abort(move child)
+}
+
+fn Engine.clear_frame_buffer(mut e: Engine) needs { std.sys.Fs } {
+    let map = std.mem.replace(mut e.frame_map, std.SharedReadMap.empty())
+    let _ = try std.SharedReadMap.close(move map)
+    if e.frame_buffer != 0 {
+        // The worker normally unlinks the file. It may still exist if the
+        // stream was stopped before the worker could open it.
+        let _ = try std.sys.Fs.remove("${e.frame_dir}/${e.frame_buffer}.rgba")
+    }
+    e.frame_buffer = 0
+    e.frame_request = 0
+}
+
+fn Engine.start_frame_buffer(mut e: Engine) -> bool needs { std.sys.Fs } {
+    if !e.shared_frames || e.frame_dir == "" { return false }
+    let buffer = e.sequence + 1
+    let path = std.path.OsPath.from_str("${e.frame_dir}/$buffer.rgba")
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 384) ?? return false
+    e.frame_buffer = buffer
+    let map = try {
+        std.sys.Fs.truncate(fd, FRAME_EDGE * FRAME_EDGE * 4)?
+        std.sys.Fs.mmap_shm_ro_fd(fd)?
+    }
+    let _ = try std.sys.Fs.close(move fd)
+    let mapped = match move map {
+        .Ok(mapped) => move mapped
+        .Err(_) => { e.clear_frame_buffer(); return false }
+    }
+    let old = std.mem.replace(mut e.frame_map, move mapped)
+    let _ = try std.SharedReadMap.close(move old)
+    e.frame_request = e.send("Page.startScreencast", "{\"format\":\"rgba\",\"sharedBuffer\":$buffer}", e.cast_session)
+    e.frame_request != 0
+}
+
+fn Engine.start_png_cast(mut e: Engine) needs { std.sys.Fs } {
+    e.clear_frame_buffer()
+    let _ = e.send("Page.startScreencast", "{\"format\":\"png\",\"maxFramesInFlight\":1}", e.cast_session)
+}
+
+fn Engine.read_pixels(mut e: Engine, width: u64, height: u64) -> bool {
+    if width == 0 || width > FRAME_EDGE || height == 0 || height > FRAME_EDGE { return false }
+    let size = width * height * 4
+    e.pixels.resize(size, 0)
+    let dest = e.pixels.slice_mut(0, size)
+    e.frame_map.copy_out(0, mut dest) == size
 }
 
 fn q(value: str) -> str { std.json.Value.Str(value.clone()).encode() }

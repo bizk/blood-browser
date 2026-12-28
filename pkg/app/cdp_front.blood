@@ -131,6 +131,8 @@ priv struct CdpConfig {
 /// What every page process is started with.
 @derive(std.Json)
 priv struct CdpPageConfig {
+    /// Private desktop launcher directory for shared viewport buffers.
+    desktop_frames: str = ""
     model_context:bool = false
     standalone:bool = false
     history_cache: bool = false

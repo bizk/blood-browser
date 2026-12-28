@@ -90,6 +90,10 @@ priv fn cdp_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
         match name {
             "--port" | "--remote-debugging-port" => { c.port = number_in(name, value, 65_535)?.to_u16(); c.port_given = true }
             "--remote-debugging-pipe" => c.pipe = true
+            "--desktop-frame-dir" => {
+                if !value.starts_with("/") || value.contains("\0") { fail bad("--desktop-frame-dir needs an absolute directory") }
+                c.page.desktop_frames = value
+            }
             "--enable-automation" | "--enable-unsafe-extension-debugging" => if !serve { automation = true }
             "--auto-open-devtools-for-tabs" => c.auto_inspect = true
             "--disable-extensions" => extensions_disabled = true
@@ -149,6 +153,9 @@ priv fn cdp_config(args: [str], secret: str) -> CdpConfig fails { ApiError } {
         set_proxies(mut trial, c.page.proxy) catch { e => fail bad("--proxy-server: ${e.message}") }
     }
     c.bidi = !serve && (c.port_given || !c.pipe)
+    if c.page.desktop_frames != "" && (serve || !c.pipe || c.port_given || c.token != "") {
+        fail bad("--desktop-frame-dir requires a private DevTools pipe")
+    }
     let local = c.host.starts_with("127.") || c.host == "::1"
     if c.token == "" && !local { fail bad("--host ${c.host} is reachable from other machines: set --token or BLOOD_BROWSER_TOKEN") }
     for b in octets(c.token) { if b < 33 || b > 126 { fail bad("the token must be printable ASCII without spaces") } }

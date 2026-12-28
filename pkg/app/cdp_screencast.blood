@@ -19,28 +19,77 @@ priv struct Cast {
     marks: u64 = 0
     hash: u64 = 0
     at: u64 = 0
+    pixel_width: u32 = 0
+    pixel_height: u32 = 0
+    shared_buffer: u64 = 0
+    shared_fd: i32 = -1
 }
 
 /// Pictures are at least this far apart. Slower than a screen, and enough for any video.
 priv const CAST_GAP: u64 = 33_000_000
 /// Drawing on a canvas leaves no trace in the document, so look again this often.
 priv const CAST_LOOK: u64 = 250_000_000
+/// The desktop maps one 4096×4096 RGBA8 buffer per stream.
+priv const DESKTOP_FRAME_EDGE: u64 = 4096
 
-priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str fails { CdpError } {
+priv fn open_cast_buffer(dir: str, buffer: u64) -> i32 needs { std.sys.Fs } fails { CdpError } {
+    if dir == "" || buffer == 0 { fail cdp_params("Shared viewport is unavailable") }
+    let path = "$dir/$buffer.rgba"
+    let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow) catch { _ => fail cdp_fail("Could not open shared viewport buffer") }
+    let ready = try {
+        let info = std.sys.Fs.stat_fd(fd)?
+        if !(info.kind is .File) || info.len != DESKTOP_FRAME_EDGE * DESKTOP_FRAME_EDGE * 4 { false }
+        else {
+            // Both processes now own the buffer. Unlink before writing any pixels.
+            std.sys.Fs.remove(path)?
+            true
+        }
+    } catch { _ => false }
+    if !ready {
+        let _ = try std.sys.Fs.close(move fd)
+        fail cdp_params("Invalid shared viewport buffer")
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn close_cast_buffer(mut cast: Cast) needs { std.sys.Fs } {
+    if cast.shared_fd < 0 { return }
+    let _ = try std.sys.Fs.close(std.os.from_raw(cast.shared_fd))
+    cast.shared_fd = -1
+}
+
+priv fn stop_cast(mut c: Cdp, session: u32) needs { std.sys.Fs } {
+    for cast in mut c.casts { if cast.session == session { close_cast_buffer(mut cast) } }
+    c.casts.retain { x => x.session != session }
+}
+
+priv fn cast_command(mut c: Cdp, session: u32, method: str, v: std.json.Value) -> str needs { std.sys.Fs } fails { CdpError } {
     match method {
         "Page.startScreencast" => {
             let format = j_str(v, "format")
-            if !(format is "" | "png" | "jpeg") { fail cdp_params("Invalid screencast format: $format") }
-            c.casts.retain { x => x.session != session }
+            if !(format is "" | "png" | "jpeg" | "rgba") { fail cdp_params("Invalid screencast format: $format") }
+            stop_cast(mut c, session)
             if c.casts.len() >= 16 { fail cdp_fail("Too many screencasts") }
+            let shared = format == "rgba"
+            let buffer = if shared { j_at(v, "sharedBuffer").as_u64() ?? 0 } else { 0 }
+            let fd = if shared { open_cast_buffer(c.config.desktop_frames, buffer)? } else { -1 }
+            let edge = DESKTOP_FRAME_EDGE.to_f64()
             c.casts.push(Cast {
                 session, jpeg: format == "jpeg", quality: std.f64.clamp(j_num(v, "quality", 80.0), 1.0, 100.0).to_u32()
-                width: j_num(v, "maxWidth", 0.0), height: j_num(v, "maxHeight", 0.0)
-                every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64(), most: std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64()
+                width: if shared { edge } else { j_num(v, "maxWidth", 0.0) }
+                height: if shared { edge } else { j_num(v, "maxHeight", 0.0) }
+                every: std.f64.max(1.0, j_num(v, "everyNthFrame", 1.0)).to_u64()
+                most: if shared { 1 } else { std.f64.clamp(j_num(v, "maxFramesInFlight", 2.0), 1.0, 60.0).to_u64() }
+                shared_buffer: buffer, shared_fd: fd
             })
         }
-        "Page.stopScreencast" => c.casts.retain { x => x.session != session }
-        _ => for x in mut c.casts { if x.session == session && x.waiting > 0 { x.waiting -= 1 } }
+        "Page.stopScreencast" => stop_cast(mut c, session)
+        _ => for x in mut c.casts {
+            if x.session != session || x.waiting == 0 { continue }
+            if x.shared_fd >= 0 && (j_at(v, "sharedBuffer").as_u64() != .Some(x.shared_buffer) ||
+                j_at(v, "sessionId").as_u64() != .Some(x.sent)) { continue }
+            x.waiting -= 1
+        }
     }
     "{}"
 }
@@ -66,7 +115,7 @@ priv fn page_marks(mut p: web.Page) -> u64 {
 }
 
 /// Take the pictures that are due. Returns when to look again, `std.u64.MAX` when nobody watches.
-priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } {
+priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, std.sys.Fs } {
     if c.casts.is_empty() { return std.u64.MAX }
     let now = std.perf.now_ns()
     if !c.frames[0].seen.commit { return now + CAST_GAP }
@@ -80,7 +129,7 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks } 
     now + CAST_GAP
 }
 
-priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks } {
+priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks, std.sys.Fs } {
     // A turn may have changed the DOM without reading geometry. The
     // renderer consumes an existing layout; don't paint the last one and
     // then mark the new version as seen.
@@ -99,10 +148,32 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
     c.casts[i].marks = marks
     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
     let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
-    if c.casts[i].sent > 0 && hash == c.casts[i].hash { return }
+    if c.casts[i].sent > 0 && hash == c.casts[i].hash && w == c.casts[i].pixel_width && h == c.casts[i].pixel_height { return }
     c.casts[i].hash = hash
+    c.casts[i].pixel_width = w
+    c.casts[i].pixel_height = h
     c.casts[i].seen += 1
     if (c.casts[i].seen - 1) % c.casts[i].every != 0 { return }
+    if c.casts[i].shared_fd >= 0 {
+        // The next write waits for the desktop to consume and acknowledge this frame.
+        let written = if w.to_u64() <= DESKTOP_FRAME_EDGE && h.to_u64() <= DESKTOP_FRAME_EDGE {
+            let fd = std.os.from_raw(c.casts[i].shared_fd)
+            let n = std.sys.Fs.write_at(fd, 0, px.view_of()) ?? 0
+            let _ = std.os.into_raw(move fd)
+            n
+        } else { 0 }
+        let session = c.casts[i].session
+        let buffer = c.casts[i].shared_buffer
+        if written != px.len() {
+            stop_cast(mut c, session)
+            c.emit_to(session, "Blood.viewportError", "{\"sharedBuffer\":$buffer}")
+            return
+        }
+        c.casts[i].sent += 1
+        c.casts[i].waiting = 1
+        c.emit_to(session, "Blood.viewportFrame", "{\"sharedBuffer\":$buffer,\"sessionId\":${c.casts[i].sent},\"width\":$w,\"height\":$h}")
+        return
+    }
     let img = image.Image { w, h, pixels: move px }
     let bytes = try { if c.casts[i].jpeg { image.jpeg_encode(img, c.casts[i].quality)? } else { image.png_encode(img)? } } catch { _ => return }
     c.casts[i].sent += 1

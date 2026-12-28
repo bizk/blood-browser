@@ -6,6 +6,9 @@ address bar to enter a URL or search DuckDuckGo. The toolbar provides back,
 forward, reload, and stop. Use the three-dot menu to reorder the selected tab
 or open Bookmarks or History.
 
+The active tab displays the engine's rendered pixels through a private shared
+buffer. Older engine builds use a live PNG stream for compatibility.
+
 | Shortcut | Action |
 |---|---|
 | Ctrl+L | Focus the address bar |
@@ -46,11 +49,13 @@ Install Blood 0.0.21, Git, and the native UI dependencies described in the
 [Blood UI documentation](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui).
 On Linux, these include Clang 19 or newer, Vulkan, wgpu-native v29, and the
 Wayland, XCB, xkbcommon, FreeType, HarfBuzz, and Fontconfig development files.
-The `blood-browser` executable must also be on `PATH`.
-
+Build the engine from the same checkout to enable the shared viewport. The
+launcher prefers this local build and also supports an engine on `PATH`.
 From the repository root, run:
 
 ```sh
+mkdir -p apps/desktop/native/.blood/bin
+BLOOD_TOOLCHAIN=0.0.21 blood build app.main -o apps/desktop/native/.blood/bin/blood-browser
 sh apps/desktop/native/build.sh
 sh apps/desktop/native/run.sh
 ```
@@ -59,6 +64,14 @@ The build script checks out the pinned Blood source in a temporary directory.
 This works around a Blood 0.0.21 compiler restriction affecting the UI library
 when it is built as an external dependency. Set `BLOOD_SOURCE_REPO` to a local
 Git repository containing the v0.0.21 tag to avoid another download.
+The desktop build finds `clang`, `clang-21`, `clang-20`, or `clang-19` on
+`PATH`. Set `BLOOD_CC` to the executable path if you use a custom Clang
+installation. Set it for the engine build as well if `clang` is unavailable
+on `PATH`.
+
+The engine build can use several GiB of RAM. If the system terminates it under
+memory pressure, free memory before retrying. You can build and run the desktop
+with an existing engine on `PATH` while preparing the matching engine build.
 
 Blood's page processes are not a security sandbox for untrusted content. See
 [SECURITY.md](../../SECURITY.md).
