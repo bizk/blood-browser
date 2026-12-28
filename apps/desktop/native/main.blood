@@ -1,0 +1,559 @@
+/// Native desktop browser backed by Blood Browser over a private CDP pipe.
+namespace desktop
+
+@derive(Copy)
+enum Panel { Page, Bookmarks, History, Extensions }
+
+enum Msg {
+    NewTab, Select(u64), Close(u64), Cycle(i64), Reorder(i64), FocusAddress(ui.Id)
+    Edit(ui.FieldChange), EditExtension(ui.FieldChange), Go, Open(str)
+    Reload, Stop, History(i64), Input(ui.InputEvent)
+    Show(Panel), Bookmark, RemoveBookmark(str), ClearHistory
+    Install, Uninstall(str), ExtensionAction(str), Restart
+}
+
+struct Tab {
+    target: str
+    session: str
+    url: str = NEW_TAB
+    pending_url: str = ""
+    title: str = ""
+    frame_id: str = ""
+    request_id: str = ""
+    navigate_id: u64 = 0
+    command_id: u64 = 0
+    image: ui.ImageId = ui.ImageId.none()
+    loading: bool = false
+    crashed: bool = false
+    error: str = ""
+    buttons: u64 = 0
+    clicks: u32 = 1
+}
+
+struct Extension { id: str, name: str, path: str }
+
+struct State {
+    tabs: Vec<Tab> = []
+    selected: u64 = 0
+    address: ui.TextField = ui.TextField {}
+    editing: bool = false
+    extension_path: ui.TextField = ui.TextField {}
+    extensions: Vec<Extension> = []
+    actions: Vec<Msg> = []
+    panel: Panel = .Page
+    profile: Profile = Profile {}
+    dirty: bool = false
+    offline: bool = false
+    notice: str = ""
+    width: u32 = 1084
+    height: u32 = 640
+}
+
+fn show_address(mut s: State) {
+    if s.tabs.is_empty() { s.address.set(""); return }
+    let tab = s.tabs[s.selected]
+    let url = if tab.pending_url != "" { tab.pending_url.clone() } else { tab.url.clone() }
+    s.address.set(if url == NEW_TAB { "" } else { url })
+    s.editing = false
+}
+
+fn select(mut s: State, position: u64) {
+    if position >= s.tabs.len() { return }
+    s.selected = position
+    s.panel = .Page
+    s.dirty = true
+    show_address(mut s)
+}
+
+fn metrics(mut e: Engine, s: State, session: str) {
+    let _ = e.send("Emulation.setDeviceMetricsOverride", "{\"width\":${s.width},\"height\":${s.height},\"deviceScaleFactor\":1,\"mobile\":false}", session)
+}
+
+fn attach(mut e: Engine, s: State, target: str, url: str) -> Option<Tab> {
+    let reply = e.request("Target.attachToTarget", "{\"targetId\":${q(target)},\"flatten\":true}", "") ?? return .None
+    let session = str_prop(reply.get_view("result") ?? return .None, "sessionId")
+    if session == "" { return .None }
+    let _ = e.send("Page.enable", "{}", session)
+    let _ = e.send("Network.enable", "{}", session)
+    metrics(mut e, s, session)
+    let _ = e.send("Page.startScreencast", "{\"format\":\"png\"}", session)
+    let tree = e.request("Page.getFrameTree", "{}", session) ?? return .None
+    let result = tree.get_view("result") ?? return .None
+    let frame = (result.get_view("frameTree") ?? return .None).get_view("frame") ?? return .None
+    .Some(Tab { target: target.clone(), session, frame_id: str_prop(frame, "id"), url: url.clone() })
+}
+
+fn close_target(mut e: Engine, target: str) {
+    let _ = e.send("Target.closeTarget", "{\"targetId\":${q(target)}}", "")
+}
+
+fn create_tab(mut e: Engine, s: State) -> Option<Tab> {
+    let reply = e.request("Target.createTarget", "{\"url\":\"about:blank\"}", "") ?? return .None
+    let target = str_prop(reply.get_view("result") ?? return .None, "targetId")
+    if target == "" { return .None }
+    let tab = attach(mut e, s, target, NEW_TAB)
+    if tab.is_none() { close_target(mut e, target) }
+    move tab
+}
+
+fn navigate(mut e: Engine, mut tab: Tab, url: str) {
+    tab.navigate_id = e.send("Page.navigate", "{\"url\":${q(url)}}", tab.session)
+    tab.pending_url = url.clone()
+    tab.loading = tab.navigate_id != 0
+    tab.error = if tab.loading { "" } else { "Could not send navigation to the engine." }
+}
+
+fn navigation_command(mut e: Engine, mut tab: Tab, method: str, params: str) {
+    tab.command_id = e.send(method, params, tab.session)
+    tab.error = ""
+}
+
+fn load_extension(mut e: Engine, mut s: State, path: str) -> bool {
+    let reply = e.request("Extensions.loadUnpacked", "{\"path\":${q(path)}}", "") ?? .Null
+    if reply.get_view("result").is_none() {
+        let error = reply_error(reply)
+        s.notice = if error == "" { "The engine did not load the extension." } else { error }
+        return false
+    }
+    true
+}
+
+fn refresh_extensions(mut e: Engine, mut s: State) {
+    let reply = e.request("Extensions.getExtensions", "{}", "") ?? return
+    let result = reply.get_view("result") ?? return
+    let values = result.get_view("extensions") ?? return
+    s.extensions.clear()
+    for i in 0..values.len() {
+        let entry = values.at_view(i) ?? continue
+        s.extensions.push(Extension { id: str_prop(entry, "id"), name: str_prop(entry, "name"), path: str_prop(entry, "path") })
+    }
+}
+
+fn restore(mut e: Engine, mut s: State) {
+    for path in s.profile.extensions { let _ = load_extension(mut e, mut s, path) }
+    refresh_extensions(mut e, mut s)
+    let _ = e.send("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}", "")
+    let urls: Vec<str> = if s.profile.tabs.is_empty() { [NEW_TAB] } else { s.profile.tabs.clone() }
+    for i in 0..minimum(MAX_TABS, urls.len()) {
+        if create_tab(mut e, s) is .Some(tab) {
+            if saved_url(urls[i]) {
+                tab.url = urls[i].clone()
+                navigate(mut e, mut tab, urls[i])
+            }
+            s.tabs.push(move tab)
+        } else {
+            s.notice = "The engine could not create a tab."
+            break
+        }
+    }
+    s.selected = minimum(s.profile.selected, s.tabs.len().saturating_sub(1))
+    show_address(mut s)
+}
+
+fn snapshot(mut s: State) {
+    if s.tabs.is_empty() { return }
+    s.profile.tabs.clear()
+    s.profile.selected = 0
+    for i in 0..s.tabs.len() {
+        let url = s.tabs[i].url
+        if url.starts_with("chrome-extension://") { continue }
+        if i <= s.selected { s.profile.selected = s.profile.tabs.len() }
+        s.profile.tabs.push(if saved_url(url) { url.clone() } else { NEW_TAB.clone() })
+    }
+    s.profile.selected = minimum(s.profile.selected, s.profile.tabs.len().saturating_sub(1))
+}
+
+fn visit(mut s: State, i: u64, url: str) {
+    if url == "" { return }
+    let changed = s.tabs[i].url != url
+    if changed { s.tabs[i].title = "" }
+    s.tabs[i].url = url.clone()
+    s.tabs[i].pending_url = ""
+    s.tabs[i].error = ""
+    if i == s.selected && !s.editing { show_address(mut s) }
+    if saved_url(url) {
+        s.profile.history.retain { entry => entry.url != url }
+        s.profile.history.push(Visit { url: url.clone(), title: s.tabs[i].title.clone() })
+        if s.profile.history.len() > 500 { let _ = try s.profile.history.remove(0) }
+    }
+    s.dirty = true
+}
+
+fn title_changed(mut s: State, i: u64, title: str) {
+    if s.tabs[i].title == title { return }
+    let title = short_label(title, 240)
+    s.tabs[i].title = title.clone()
+    if s.profile.history.find_index({ entry => entry.url == s.tabs[i].url }) is .Some(at) {
+        s.profile.history[at].title = title
+        s.dirty = true
+    }
+}
+
+fn popup(mut e: Engine, mut s: State, target: str, url: str) {
+    if s.tabs.len() >= MAX_TABS {
+        close_target(mut e, target)
+        s.notice = "Close a tab before opening another."
+        return
+    }
+    if attach(mut e, s, target, if url == "" { NEW_TAB } else { url }) is .Some(tab) {
+        s.tabs.push(move tab)
+        select(mut s, s.tabs.len() - 1)
+    } else {
+        close_target(mut e, target)
+        s.notice = "Could not open the new page."
+    }
+}
+
+fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.json.Value) -> bool needs { ui.WindowHost } {
+    let method = str_prop(message, "method")
+    let session = str_prop(message, "sessionId")
+    let empty = std.json.Value.Null
+    let params = message.get_view("params") ?? empty
+    if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
+        let info = params.get_view("targetInfo") ?? return false
+        let target = str_prop(info, "targetId")
+        if str_prop(info, "type") != "page" || target == "" { return false }
+        if s.tabs.find_index({ tab => tab.target == target }) is .Some(i) {
+            if method == "Target.targetInfoChanged" && s.tabs[i].url == str_prop(info, "url") {
+                title_changed(mut s, i, str_prop(info, "title"))
+                return true
+            }
+        } else if method == "Target.targetCreated" {
+            let url = str_prop(info, "url")
+            let opener = str_prop(info, "openerId")
+            if url.starts_with("chrome-extension://") || (opener != "" && s.tabs.any({ tab => tab.target == opener })) {
+                popup(mut e, mut s, target, url)
+                return true
+            }
+        }
+        return false
+    }
+    if method == "Target.targetDestroyed" || method == "Target.targetCrashed" {
+        let target = str_prop(params, "targetId")
+        let i = s.tabs.find_index({ tab => tab.target == target }) ?? return false
+        s.tabs[i].crashed = true
+        s.tabs[i].loading = false
+        return true
+    }
+    if session == "" { return false }
+    if method == "Page.screencastFrame" {
+        let seq = int_prop(params, "sessionId")
+        let _ = e.send("Page.screencastFrameAck", "{\"sessionId\":$seq}", session)
+    }
+    let i = s.tabs.find_index({ tab => tab.session == session }) ?? return false
+    let id = int_prop(message, "id")
+    if id != 0 {
+        if id != s.tabs[i].navigate_id && id != s.tabs[i].command_id { return false }
+        let result = message.get_view("result") ?? empty
+        let error_text = str_prop(result, "errorText")
+        let error = if error_text != "" { error_text } else { reply_error(message) }
+        if error != "" {
+            s.tabs[i].loading = false
+            if error != "net::ERR_ABORTED" { s.tabs[i].error = "Navigation failed: $error" }
+        }
+        if id == s.tabs[i].navigate_id { s.tabs[i].navigate_id = 0 }
+        if id == s.tabs[i].command_id { s.tabs[i].command_id = 0 }
+        return error != ""
+    }
+    let main_frame = str_prop(params, "frameId") == s.tabs[i].frame_id
+    match method {
+        "Page.frameNavigated" => {
+            let frame = params.get_view("frame") ?? return false
+            if frame.get_view("parentId").is_some() { return false }
+            s.tabs[i].frame_id = str_prop(frame, "id")
+            visit(mut s, i, str_prop(frame, "url"))
+        }
+        "Page.navigatedWithinDocument" => {
+            if !main_frame { return false }
+            visit(mut s, i, str_prop(params, "url"))
+            s.tabs[i].loading = false
+        }
+        "Page.frameStartedNavigating" => {
+            if !main_frame { return false }
+            s.tabs[i].pending_url = str_prop(params, "url")
+            s.tabs[i].loading = true
+            s.tabs[i].error = ""
+            s.tabs[i].request_id = ""
+            if s.selected == i && !s.editing { show_address(mut s) }
+        }
+        "Page.frameStoppedLoading" => {
+            if !main_frame { return false }
+            s.tabs[i].loading = false
+        }
+        "Network.requestWillBeSent" => {
+            if !main_frame || str_prop(params, "type") != "Document" { return false }
+            s.tabs[i].request_id = str_prop(params, "requestId")
+        }
+        "Network.loadingFailed" => {
+            if s.tabs[i].request_id == "" || str_prop(params, "requestId") != s.tabs[i].request_id { return false }
+            let error = str_prop(params, "errorText")
+            if error != "" && error != "net::ERR_ABORTED" { s.tabs[i].error = "Navigation failed: $error" }
+            s.tabs[i].loading = false
+        }
+        "Inspector.targetCrashed" => {
+            s.tabs[i].crashed = true
+            s.tabs[i].loading = false
+        }
+        "Page.screencastFrame" => {
+            let bytes = std.enc.base64_decode_vec(str_prop(params, "data"), .Standard) ?? return false
+            let picture = image.decode(bytes.view_of(), image.Caps {}) ?? return false
+            let image = sh.replace_image(s.tabs[i].image, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+            if image.is_none() { return false }
+            s.tabs[i].image = image
+            return i == s.selected
+        }
+        _ => return false
+    }
+    true
+}
+
+fn release(mut e: Engine, mut sh: ui.Window, tab: Tab) needs { ui.WindowHost } {
+    close_target(mut e, tab.target)
+    if !tab.image.is_none() { sh.release_image(tab.image) }
+}
+
+fn open_url(mut e: Engine, mut s: State, mut sh: ui.Window, url: str) needs { ui.WindowHost } {
+    if url == "" || e.dead { return }
+    if s.tabs.is_empty() || s.tabs[s.selected].crashed {
+        let replacement = create_tab(mut e, s) ?? { s.notice = "The engine could not create a tab."; return }
+        if s.tabs.is_empty() { s.tabs.push(move replacement); s.selected = 0 }
+        else {
+            release(mut e, mut sh, s.tabs[s.selected])
+            s.tabs[s.selected] = move replacement
+        }
+    }
+    navigate(mut e, mut s.tabs[s.selected], url)
+    s.notice = ""
+    s.panel = .Page
+    show_address(mut s)
+}
+
+fn go_history(mut e: Engine, mut s: State, step: i64) {
+    if s.tabs.is_empty() || s.tabs[s.selected].crashed || e.dead { return }
+    let reply = e.request("Page.getNavigationHistory", "{}", s.tabs[s.selected].session) ?? return
+    let result = reply.get_view("result") ?? return
+    let at = int_prop(result, "currentIndex").to_i64() + step
+    if at < 0 { return }
+    let entries = result.get_view("entries") ?? return
+    let entry = entries.at_view(at.to_u64()) ?? return
+    let id = int_prop(entry, "id")
+    s.panel = .Page
+    s.editing = false
+    navigation_command(mut e, mut s.tabs[s.selected], "Page.navigateToHistoryEntry", "{\"entryId\":$id}")
+}
+
+fn handle(mut e: Engine, mut s: State, mut sh: ui.Window, message: Msg) needs { ui.WindowHost, std.sys.Fs } {
+    match message {
+        .NewTab => if !e.dead && s.tabs.len() < MAX_TABS {
+            if create_tab(mut e, s) is .Some(tab) {
+                s.tabs.push(move tab)
+                select(mut s, s.tabs.len() - 1)
+            } else { s.notice = "The engine could not create a tab." }
+        }
+        .Select(i) => select(mut s, i)
+        .Cycle(step) => if !s.tabs.is_empty() {
+            let n = s.tabs.len().to_i64()
+            select(mut s, ((s.selected.to_i64() + step + n) % n).to_u64())
+        }
+        .Reorder(step) => if !s.tabs.is_empty() {
+            let i = s.selected.to_i64() + step
+            if i >= 0 && i < s.tabs.len().to_i64() {
+                s.tabs.swap(s.selected, i.to_u64())
+                s.selected = i.to_u64()
+                s.dirty = true
+            }
+        }
+        .Close(index) => {
+            let i = if index == MAX_TABS { s.selected } else { index }
+            if i >= s.tabs.len() { return }
+            if s.tabs.len() == 1 && !e.dead {
+                let tab = create_tab(mut e, s) ?? { s.notice = "The engine could not open a replacement tab."; return }
+                s.tabs.push(move tab)
+            }
+            let tab = s.tabs.remove(i) ?? return
+            release(mut e, mut sh, tab)
+            if s.selected > i { s.selected -= 1 }
+            s.selected = minimum(s.selected, s.tabs.len().saturating_sub(1))
+            show_address(mut s)
+            s.dirty = true
+        }
+        .Go => open_url(mut e, mut s, mut sh, address_url(s.address.value))
+        .Open(url) => open_url(mut e, mut s, mut sh, url)
+        .Reload => if !s.tabs.is_empty() && !e.dead {
+            let tab = s.tabs[s.selected]
+            if tab.crashed {
+                let url = if tab.pending_url != "" { tab.pending_url.clone() } else { tab.url.clone() }
+                open_url(mut e, mut s, mut sh, url)
+            } else {
+                s.panel = .Page
+                s.editing = false
+                navigation_command(mut e, mut s.tabs[s.selected], "Page.reload", "{}")
+            }
+        }
+        .Stop => if !s.tabs.is_empty() && s.tabs[s.selected].loading && !e.dead {
+            navigation_command(mut e, mut s.tabs[s.selected], "Page.stopLoading", "{}")
+            s.tabs[s.selected].loading = false
+            s.tabs[s.selected].pending_url = ""
+            show_address(mut s)
+        }
+        .History(step) => go_history(mut e, mut s, step)
+        .Input(event) => if !s.tabs.is_empty() && s.panel is .Page { input(mut e, mut s.tabs[s.selected], event) }
+        .Show(panel) => {
+            s.panel = move panel
+            s.notice = ""
+        }
+        .Bookmark => if !s.tabs.is_empty() {
+            let tab = s.tabs[s.selected]
+            if !saved_url(tab.url) { return }
+            if s.profile.bookmarks.any({ visit => visit.url == tab.url }) {
+                s.profile.bookmarks.retain { visit => visit.url != tab.url }
+                s.notice = "Bookmark removed."
+            } else {
+                if s.profile.bookmarks.len() >= 500 { s.notice = "Remove a bookmark before saving another."; return }
+                s.profile.bookmarks.push(Visit { url: tab.url.clone(), title: tab.title.clone() })
+                s.notice = "Bookmark saved."
+            }
+            s.dirty = true
+        }
+        .RemoveBookmark(url) => { s.profile.bookmarks.retain { visit => visit.url != url }; s.dirty = true }
+        .ClearHistory => { s.profile.history.clear(); s.dirty = true }
+        .Install => if !e.dead {
+            let raw = s.extension_path.value.trim()
+            if !raw.starts_with("/") || raw.len() > 4096 || raw.contains("\0") {
+                s.notice = "Enter an absolute path to an unpacked extension folder."
+                return
+            }
+            let path = std.sys.Fs.resolve(raw) ?? { s.notice = "Extension folder not found."; return }
+            let previous = s.extensions.clone()
+            if load_extension(mut e, mut s, path) {
+                refresh_extensions(mut e, mut s)
+                // An extension with a manifest key can replace a copy in another directory.
+                for old in previous {
+                    if s.extensions.any({ extension => extension.id == old.id && extension.path != old.path }) {
+                        s.profile.extensions.retain { item => item != old.path }
+                    }
+                }
+                if !s.profile.extensions.contains(path) { s.profile.extensions.push(path) }
+                s.extension_path.set("")
+                s.notice = "Extension loaded."
+                s.dirty = true
+            }
+        }
+        .Uninstall(id) => {
+            if s.extensions.find_index({ extension => extension.id == id }) is .Some(i) {
+                let reply = e.request("Extensions.uninstall", "{\"id\":${q(id)}}", "") ?? .Null
+                if reply.get_view("result").is_none() { s.notice = "Could not remove the extension."; return }
+                let path = s.extensions[i].path.clone()
+                s.profile.extensions.retain { item => item != path }
+                refresh_extensions(mut e, mut s)
+            } else { s.profile.extensions.retain { item => item != id } }
+            s.notice = "Extension removed."
+            s.dirty = true
+        }
+        .ExtensionAction(id) => if !s.tabs.is_empty() && !e.dead {
+            let target = s.tabs[s.selected].target
+            let reply = e.request("Extensions.triggerAction", "{\"id\":${q(id)},\"targetId\":${q(target)}}", "") ?? .Null
+            let error = reply_error(reply)
+            if reply.get_view("result").is_some() { s.panel = .Page }
+            else { s.notice = if error == "" { "Could not open extension action." } else { error } }
+        }
+        _ => ()
+    }
+}
+
+fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    let sh = ui.Window.open(1100.0, 780.0, "Blood Browser", .Light, .Standard {})
+    if !sh.is_open() { return 2 }
+    let e = Engine.open(dir) ?? { sh.close(); return 3 }
+    let s = State { profile: move profile }
+    restore(mut e, mut s)
+    let w = ui.Scene.open<Msg>(2048, 1100.0, 780.0)
+    let ev = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let text = ui.OutlineText { advance: 8.5 }
+    while true {
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
+        if !sh.poll_inputs_with(12, mut into, mut w, mut s, text, draw, on) { break }
+        // Root padding, the three chrome rows, and the three gaps above the viewport.
+        let width = std.f32.max(1.0, w.slab.v.vw - 16.0).to_u32()
+        let height = std.f32.max(1.0, w.slab.v.vh - 138.0).to_u32()
+        if width != s.width || height != s.height {
+            s.width = width
+            s.height = height
+            for tab in s.tabs { metrics(mut e, s, tab.session) }
+            w.invalidate()
+        }
+        for message in std.mem.take(mut s.actions) {
+            if message is .Restart && e.dead {
+                if Engine.open(dir) is .Some(fresh) {
+                    snapshot(mut s)
+                    let old = std.mem.replace(mut e, move fresh)
+                    old.close()
+                    for tab in s.tabs {
+                        if !tab.image.is_none() { sh.release_image(tab.image) }
+                    }
+                    s.tabs.clear()
+                    s.extensions.clear()
+                    s.offline = false
+                    s.notice = ""
+                    restore(mut e, mut s)
+                }
+            } else {
+                handle(mut e, mut s, mut sh, message)
+            }
+            w.invalidate()
+        }
+        for _ in 0..32u64 {
+            let message = e.receive(0) ?? break
+            if process_message(mut e, mut s, mut sh, message) { w.invalidate() }
+        }
+        if e.dead != s.offline {
+            s.offline = e.dead
+            w.invalidate()
+        }
+        if s.dirty {
+            snapshot(mut s)
+            if !save_profile(dir, s.profile) {
+                s.notice = "Could not save the browser profile."
+                w.invalidate()
+            }
+            s.dirty = false
+        }
+        let kind = w.step_with(s, mut sh, text, draw)
+        if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+    }
+    e.close()
+    sh.close()
+    0
+}
+
+fn start() -> u8 needs { std.sys.Host, ui.WindowHost } {
+    try {
+        let dir = profile_dir()
+        if !dir.starts_with("/") {
+            std.sys.Stdio.eprintln("blood-desktop: an absolute profile directory is required")
+            return 1
+        }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.with_lock("$dir/desktop.lock", .ExclusiveNonBlocking, { =>
+            let profile = read_profile(dir)?
+            run(dir, move profile)
+        })?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("blood-desktop: cannot open profile ($kind): $path")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("blood-desktop: invalid profile.json")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        provide { std.sys.Host } { start() }
+    }
+}
+
+fn minimum(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

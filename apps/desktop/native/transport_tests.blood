@@ -1,0 +1,44 @@
+namespace desktop
+
+test "persistent pipe can render a page" {
+    provide { std.sys.SystemProcess } {
+        let engine = Engine.open() ?? fail std.NotFound {}
+        defer { engine.close() }
+        let created = engine.request("Target.createTarget", "{\"url\":\"about:blank\"}", "") ?? fail std.NotFound {}
+        let result = created.get_view("result") ?? fail std.NotFound {}
+        let id = (result.get_view("targetId") ?? fail std.NotFound {}).as_str() ?? fail std.NotFound {}
+        let params = "{\"targetId\":${std.json.Value.Str(id).encode()},\"flatten\":true}"
+        let attached = engine.request("Target.attachToTarget", params, "") ?? fail std.NotFound {}
+        let result = attached.get_view("result") ?? fail std.NotFound {}
+        let session = (result.get_view("sessionId") ?? fail std.NotFound {}).as_str() ?? fail std.NotFound {}
+        let enabled = engine.request("Page.enable", "{}", session) ?? fail std.NotFound {}
+        assert enabled.get_view("result").is_some()
+        let navigated = engine.request("Page.navigate", "{\"url\":\"data:text/html,<h1>Hello</h1>\"}", session) ?? fail std.NotFound {}
+        assert navigated.get_view("result").is_some()
+        let screenshot = engine.request("Page.captureScreenshot", "{\"format\":\"png\"}", session) ?? fail std.NotFound {}
+        let result = screenshot.get_view("result") ?? fail std.NotFound {}
+        let data = (result.get_view("data") ?? fail std.NotFound {}).as_str() ?? fail std.NotFound {}
+        let bytes = std.enc.base64_decode_vec(data, .Standard)?
+        let picture = image.decode(bytes.view_of(), image.Caps {})?
+        // A synchronous command must leave any intervening CDP events available to the UI.
+        let committed = false
+        for _ in 0..40 {
+            let event = engine.receive(5_000_000) ?? continue
+            if str_prop(event, "method") == "Page.frameNavigated" && str_prop(event, "sessionId") == session {
+                committed = true
+                break
+            }
+        }
+        assert committed
+        assert picture.w > 0 && picture.h > 0
+        assert picture.pixels.len() == picture.w.to_u64() * picture.h.to_u64() * 4
+    }
+}
+
+test "address field distinguishes destinations from search text" {
+    assert address_url(" localhost:8080/page ") == "http://localhost:8080/page"
+    assert address_url("example.org/page") == "https://example.org/page"
+    assert address_url("https://example.org/a?b=c") == "https://example.org/a?b=c"
+    assert address_url("blood & browser") == "https://duckduckgo.com/?q=blood+%26+browser"
+    assert address_url("search https://example.org") == "https://duckduckgo.com/?q=search+https%3A%2F%2Fexample.org"
+}

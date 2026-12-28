@@ -1,0 +1,176 @@
+/// Browser chrome and library views.
+namespace desktop
+
+fn edit(move change: ui.FieldChange) -> Msg { .Edit(move change) }
+fn edit_extension(move change: ui.FieldChange) -> Msg { .EditExtension(move change) }
+fn page_input(move event: ui.InputEvent) -> ui.Reply<Msg> { .Send(.Input(move event)) }
+
+fn button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, disabled: bool = false) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { size: .Sm, disabled }, .Light, move msg)
+}
+
+fn short_label(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let end = std.text.floor_char_boundary(value, limit)
+    "${value[..end]}…"
+}
+
+fn shortcut(mut v: ui.View<Msg>, key: ui.KeyIn, mods: ui.Mods, msg: Msg, local: bool) {
+    if local { v.on_key(key, mods, msg.clone()) }
+    else { v.key(key, mods, msg.clone()) }
+}
+
+fn shortcuts(mut v: ui.View<Msg>, address: ui.Id, local: bool, loading: bool) {
+    for mods in [ui.Mods { ctrl: true }, ui.Mods { cmd: true }] {
+        shortcut(mut v, .Char { ch: 108 }, mods, .FocusAddress(address), local)
+        shortcut(mut v, .Char { ch: 116 }, mods, .NewTab, local)
+        shortcut(mut v, .Char { ch: 119 }, mods, .Close(MAX_TABS), local)
+        shortcut(mut v, .Char { ch: 114 }, mods, .Reload, local)
+        shortcut(mut v, .Char { ch: 100 }, mods, .Bookmark, local)
+        shortcut(mut v, .Char { ch: 104 }, mods, .Show(.History), local)
+        shortcut(mut v, .Tab, mods, .Cycle(1), local)
+        let shift = ui.Mods { cmd: mods.cmd, ctrl: mods.ctrl, shift: true }
+        shortcut(mut v, .Tab, shift, .Cycle(-1), local)
+        shortcut(mut v, .PageUp, shift, .Reorder(-1), local)
+        shortcut(mut v, .PageDown, shift, .Reorder(1), local)
+    }
+    shortcut(mut v, .Left, ui.Mods { opt: true }, .History(-1), local)
+    shortcut(mut v, .Right, ui.Mods { opt: true }, .History(1), local)
+    shortcut(mut v, .F { n: 5 }, ui.Mods {}, .Reload, local)
+    if loading { shortcut(mut v, .Escape, ui.Mods {}, .Stop, local) }
+}
+
+fn library(mut v: ui.View<Msg>, s: State) {
+    v.scroll("library", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        match s.panel {
+            .Extensions => {
+                v.label("Extensions · Unpacked Manifest V3")
+                v.row("install", ui.Box.row(6.0)) { mut v =>
+                    v.text_field("folder", "Absolute path to the extension folder", s.extension_path, ui.FieldSpec {}, edit_extension)
+                    v.on_key(.Enter, ui.Mods {}, .Install)
+                    button(mut v, "load", "Load unpacked", .Install, s.offline)
+                }
+                if s.extensions.is_empty() { v.label("No extensions loaded") }
+                for extension in s.extensions {
+                    let key = extension.id.clone()
+                    v.row(key, ui.Box.row(8.0)) { mut v =>
+                        button(mut v, "run", short_label(extension.name, 48), .ExtensionAction(extension.id.clone()), s.offline || s.tabs.is_empty())
+                        button(mut v, "remove", "Remove", .Uninstall(extension.id.clone()), s.offline)
+                        v.label(short_label(extension.path, 56))
+                    }
+                }
+                for path in s.profile.extensions {
+                    if !s.extensions.any({ extension => extension.path == path }) {
+                        v.row(path, ui.Box.row(8.0)) { mut v =>
+                            v.label(short_label("Unavailable: $path", 80))
+                            button(mut v, "forget", "Forget", .Uninstall(path.clone()))
+                        }
+                    }
+                }
+            }
+            .Bookmarks | .History => {
+                let bookmarks = s.panel is .Bookmarks
+                v.row("heading", ui.Box.row(8.0)) { mut v =>
+                    v.label(if bookmarks { "Bookmarks" } else { "Browsing history" })
+                    if !bookmarks && !s.profile.history.is_empty() {
+                        button(mut v, "clear", "Clear history", .ClearHistory)
+                    }
+                }
+                let visits = if bookmarks { s.profile.bookmarks } else { s.profile.history }
+                if visits.is_empty() { v.label(if bookmarks { "No bookmarks yet" } else { "No pages in history" }) }
+                for i in 0..visits.len() {
+                    let visit = visits[visits.len() - i - 1]
+                    v.row_ix(i, ui.Box.row(8.0)) { mut v =>
+                        let label = if visit.title == "" || visit.title == visit.url { visit.url.clone() } else { "${visit.title} · ${visit.url}" }
+                        button(mut v, "visit", short_label(label, 76), .Open(visit.url.clone()), s.offline)
+                        if bookmarks { button(mut v, "remove", "Remove", .RemoveBookmark(visit.url.clone())) }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.light()
+    let root = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(8.0) })
+    let address = v.scope_id().child("root").child("toolbar").child("address")
+    let loading = !s.offline && !s.tabs.is_empty() && s.tabs[s.selected].loading
+    shortcuts(mut v, address, false, loading)
+    v.col("root", ui.Box { h: .Fill, gap: 6.0, style: root }) { mut v =>
+        v.row("tabs", ui.Box { h: .Fixed { pt: 38.0 }, gap: 4.0, align: .Center }) { mut v =>
+            let count = 1 + s.width.to_u64().saturating_sub(320) / 130
+            let first = minimum(s.selected, s.tabs.len().saturating_sub(count))
+            let first = if s.selected < count { 0 } else { first }
+            button(mut v, "previous", "‹", .Cycle(-1), s.tabs.len() <= 1)
+            for i in first..minimum(s.tabs.len(), first + count) {
+                let tab = s.tabs[i]
+                let label = if tab.title != "" { tab.title.clone() }
+                    else if tab.url == NEW_TAB { "New tab" }
+                    else { tab.url.clone() }
+                let key = tab.target.clone()
+                ui.kit.button(mut v, key, short_label(label, 10), ui.kit.ButtonStyle {
+                    size: .Sm, kind: if i == s.selected { .Primary } else { .Secondary }
+                }, .Light, .Select(i))
+                button(mut v, "close-$key", "×", .Close(i))
+            }
+            button(mut v, "next", "›", .Cycle(1), s.tabs.len() <= 1)
+            button(mut v, "new", "+", .NewTab, s.offline || s.tabs.len() >= MAX_TABS)
+            button(mut v, "move-left", "←", .Reorder(-1), s.selected == 0)
+            button(mut v, "move-right", "→", .Reorder(1), s.selected + 1 >= s.tabs.len())
+        }
+        let tab = if s.tabs.is_empty() { Tab { target: "", session: "" } } else { s.tabs[s.selected].clone() }
+        v.row("toolbar", ui.Box { h: .Fixed { pt: 42.0 }, gap: 6.0, align: .Center }) { mut v =>
+            button(mut v, "back", "Back", .History(-1), s.offline)
+            button(mut v, "forward", "Forward", .History(1), s.offline)
+            if tab.loading && !s.offline { button(mut v, "stop", "Stop", .Stop) }
+            else { button(mut v, "reload", "Reload", .Reload, s.offline) }
+            v.text_field("address", "Search DuckDuckGo or enter a URL", s.address, ui.FieldSpec {}, edit)
+            v.on_key(.Enter, ui.Mods {}, .Go)
+            button(mut v, "go", "Go", .Go, s.offline)
+            let saved = s.profile.bookmarks.any({ visit => visit.url == tab.url })
+            button(mut v, "star", if saved { "★" } else { "☆" }, .Bookmark, !saved_url(tab.url))
+            button(mut v, "bookmarks", "Bookmarks", .Show(.Bookmarks))
+            button(mut v, "history", "History", .Show(.History))
+            button(mut v, "extensions", "Extensions", .Show(.Extensions))
+        }
+        v.row("status", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            if !(s.panel is .Page) { button(mut v, "page", "Return to page", .Show(.Page)) }
+            if s.offline { button(mut v, "restart", "Restart engine", .Restart) }
+            let message = if s.offline { "The browser engine disconnected." }
+                else if tab.error != "" && s.panel is .Page { tab.error.clone() }
+                else if s.notice != "" { s.notice.clone() }
+                else if tab.loading { "Loading…" }
+                else { "" }
+            if message != "" { v.label(short_label(message, 110)) }
+        }
+        if !(s.panel is .Page) { library(mut v, s) }
+        else if tab.crashed {
+            v.label("This tab stopped working. Reload to reopen it.")
+        } else if tab.url == NEW_TAB && !tab.loading {
+            v.col("new-tab-page", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                v.label("Blood Browser")
+                button(mut v, "search", "Search DuckDuckGo or enter a URL", .FocusAddress(address))
+                v.row("links", ui.Box.row(8.0)) { mut v =>
+                    button(mut v, "saved", "Bookmarks", .Show(.Bookmarks))
+                    button(mut v, "recent", "History", .Show(.History))
+                }
+            }
+        } else if !tab.image.is_none() {
+            v.image("page", ui.Size { w: s.width.to_f32(), h: s.height.to_f32() }, tab.image)
+            v.on_input(page_input)
+            shortcuts(mut v, address, true, loading)
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Edit(change) => { if s.address.apply_change(change) is .Changed { s.editing = true } }
+        .EditExtension(change) => { let _ = s.extension_path.apply_change(change) }
+        .FocusAddress(id) => { s.address.select_all(); cmds.focus(id) }
+        _ => s.actions.push(msg.clone())
+    }
+    move cmds
+}

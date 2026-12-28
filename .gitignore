@@ -5,6 +5,7 @@
 node_modules/
 /third_party/checkouts/
 __pycache__/
+/apps/desktop/native/blood-desktop
 
 # Local recorded pages must never be committed.
 prod-pages/

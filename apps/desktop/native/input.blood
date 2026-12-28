@@ -1,0 +1,63 @@
+/// Page input forwarded in the viewport’s coordinate system.
+namespace desktop
+
+fn mouse_button(button: ui.Button) -> (str, u64) {
+    match button { .Left => ("left", 1), .Right => ("right", 2), .Middle => ("middle", 4) }
+}
+
+fn key_name(key: ui.KeyIn) -> str {
+    match key {
+        .Tab => "Tab", .Enter => "Enter", .Escape => "Escape", .Backspace => "Backspace",
+        .Space => " ", .Delete => "Delete", .Home => "Home", .End => "End",
+        .PageUp => "PageUp", .PageDown => "PageDown", .Left => "ArrowLeft",
+        .Right => "ArrowRight", .Up => "ArrowUp", .Down => "ArrowDown",
+        .F { n } => "F$n",
+        .Char { ch } => {
+            let bytes = std.bytes.Bytes.new()
+            let _ = bytes.push_scalar(ch)
+            bytes.to_str() ?? ""
+        }
+        _ => ""
+    }
+}
+
+fn send_key(mut e: Engine, session: str, key: ui.KeyIn, kind: str, mods: u64, repeat: bool) {
+    let name = key_name(key)
+    if name == "" { return }
+    let _ = e.send("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":${q(name)},\"modifiers\":$mods,\"autoRepeat\":$repeat}", session)
+}
+
+fn input(mut e: Engine, mut tab: Tab, ev: ui.InputEvent) {
+    if tab.crashed { return }
+    let session = tab.session
+    let x = ev.x.to_i32()
+    let y = ev.y.to_i32()
+    // The UI host maps Ctrl to its primary shortcut bit on Linux and Windows.
+    let mac = std.os.macos()
+    let ctrl = if mac { ev.mods.ctrl } else { ev.mods.cmd }
+    let meta = if mac { ev.mods.cmd } else { ev.mods.ctrl }
+    let mods = (if ev.mods.opt { 1u64 } else { 0 }) | (if ctrl { 2u64 } else { 0 })
+        | (if meta { 4u64 } else { 0 }) | (if ev.mods.shift { 8u64 } else { 0 })
+    match ev.kind {
+        .Down { button, clicks } => {
+            let (name, bit) = mouse_button(button)
+            tab.buttons |= bit
+            tab.clicks = clicks
+            let _ = e.send("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":$x,\"y\":$y,\"button\":\"$name\",\"buttons\":${tab.buttons},\"modifiers\":$mods,\"clickCount\":$clicks}", session)
+        }
+        .Up { button } => {
+            let (name, bit) = mouse_button(button)
+            tab.buttons &= ~bit
+            let _ = e.send("Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":$x,\"y\":$y,\"button\":\"$name\",\"buttons\":${tab.buttons},\"modifiers\":$mods,\"clickCount\":${tab.clicks}}", session)
+        }
+        .Move => { let _ = e.send("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y,\"buttons\":${tab.buttons},\"modifiers\":$mods}", session) }
+        .Wheel { dx, dy, .. } => {
+            let _ = e.send("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaX\":${dx.to_i32()},\"deltaY\":${dy.to_i32()},\"modifiers\":$mods}", session)
+        }
+        .Text { text } => { let _ = e.send("Input.insertText", "{\"text\":${q(text)}}", session) }
+        .Key { key, repeat } => send_key(mut e, session, key, "keyDown", mods, repeat)
+        .KeyUp { key } => send_key(mut e, session, key, "keyUp", mods, false)
+        .Cancel => tab.buttons = 0
+        _ => ()
+    }
+}

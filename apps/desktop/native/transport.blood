@@ -1,0 +1,104 @@
+/// A private CDP pipe to a locally launched Blood Browser process.
+namespace desktop
+
+struct Engine {
+    child: std.sys.IoChild
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    scanned: u64 = 0
+    deferred: Vec<std.json.Value> = []
+    sequence: u64 = 0
+    dead: bool = false
+}
+
+fn Engine.open(profile: str = "") -> Option<Engine> needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "exec 3<&0 4>&1; exec env -u BLOOD_BROWSER_TOKEN blood-browser --remote-debugging-pipe --no-startup-window --enable-automation \"$$@\"")
+    std.sys.arg(mut cmd, "blood-desktop")
+    if profile != "" { std.sys.arg(mut cmd, "--user-data-dir=$profile/engine") }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    .Some(Engine { child: move child })
+}
+
+fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    if !e.dead { let _ = e.send("Browser.close", "{}", "") }
+    e.child.close_stdin()
+    let _ = try e.child.wait_within(1_000_000_000)
+    std.sys.IoChild.abort(move e.child)
+}
+
+fn q(value: str) -> str { std.json.Value.Str(value.clone()).encode() }
+
+fn Engine.send(mut e: Engine, method: str, params: str, session: str) -> u64 {
+    if e.dead { return 0 }
+    e.sequence += 1
+    let routing = if session == "" { "" } else { ",\"sessionId\":${q(session)}" }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("{\"id\":${e.sequence},\"method\":${q(method)},\"params\":$params$routing}")
+    bytes.push_byte(0)
+    try {
+        e.child.write_all(bytes.view_of())?
+        e.sequence
+    } catch {
+        _ => { e.dead = true; 0 }
+    }
+}
+
+fn Engine.read_frame(mut e: Engine, timeout: u64) -> Option<std.json.Value> {
+    if e.scanned == e.incoming.len() {
+        let nread = try { e.child.read_stdout_within(mut e.incoming, timeout)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) { e.dead = true }
+                return .None
+            }
+        }
+        if nread == 0 { e.dead = true; return .None }
+    }
+    let n = e.incoming.len()
+    for i in e.scanned..n {
+        if e.incoming.view_of()[i] != 0 { continue }
+        let value: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(e.incoming.view_range(0, i))?) } catch { std.json.Bad { .. } => .None }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(e.incoming.view_range(i + 1, n))
+        e.incoming = move rest
+        e.scanned = 0
+        return move value
+    }
+    e.scanned = n
+    .None
+}
+
+fn Engine.receive(mut e: Engine, timeout: u64) -> Option<std.json.Value> {
+    if !e.deferred.is_empty() { return .Some(e.deferred.remove(0) ?? return .None) }
+    if e.dead { return .None }
+    e.read_frame(timeout)
+}
+
+fn Engine.request(mut e: Engine, method: str, params: str, session: str) -> Option<std.json.Value> {
+    let id = e.send(method, params, session)
+    if id == 0 { return .None }
+    let deadline = std.perf.now_ns() + 2_000_000_000
+    while !e.dead && std.perf.now_ns() < deadline {
+        let value = e.read_frame(25_000_000) ?? continue
+        if int_prop(value, "id") == id { return .Some(move value) }
+        e.deferred.push(move value)
+    }
+    .None
+}
+
+fn str_prop(v: std.json.Value, key: str) -> str {
+    let x = v.get_view(key) ?? return ""
+    x.as_str() ?? ""
+}
+
+fn int_prop(v: std.json.Value, key: str) -> u64 {
+    let x = v.get_view(key) ?? return 0
+    x.as_u64() ?? 0
+}
+
+fn reply_error(v: std.json.Value) -> str {
+    let err = v.get_view("error") ?? return ""
+    str_prop(err, "message")
+}
