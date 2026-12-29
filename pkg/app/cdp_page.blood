@@ -36,6 +36,7 @@ priv struct PageSess {
     runtime: bool = false
     issues: bool = false
     network: bool = false
+    navigation_errors: bool = false
     /// It hears `Performance.metrics`, for each `console.timeStamp`.
     metrics: bool = false
     /// First epoch of this session's current Profiler interval, or 0 if stopped.

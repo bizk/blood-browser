@@ -27,6 +27,10 @@ struct Tab {
     history_step: i64 = 0
     image: ui.ImageId = ui.ImageId.none()
     loading: bool = false
+    /// Start a fresh stream at load completion or after a short grace period for subresources.
+    cast_after: u64 = 0
+    /// Allow the first viewport frame to arrive before redrawing the toolbar.
+    paint_deadline: u64 = 0
     crashed: bool = false
     error: str = ""
     buttons: u64 = 0
@@ -80,7 +84,8 @@ fn attach(mut e: Engine, s: State, target: str, url: str) -> Option<Tab> {
     let session = str_prop(reply.get_view("result") ?? return .None, "sessionId")
     if session == "" { return .None }
     let _ = e.send("Page.enable", "{}", session)
-    let _ = e.send("Network.enable", "{}", session)
+    // Older engines ignore the option and report failures through Network events.
+    let _ = e.send("Network.enable", "{\"bloodNavigationErrorsOnly\":true}", session)
     metrics(mut e, s, session)
     let tree = e.request("Page.getFrameTree", "{}", session) ?? return .None
     let result = tree.get_view("result") ?? return .None
@@ -90,6 +95,7 @@ fn attach(mut e: Engine, s: State, target: str, url: str) -> Option<Tab> {
 
 fn update_cast(mut e: Engine, s: State) needs { std.sys.Fs } {
     let session = if !e.dead && s.panel is .Page && !s.tabs.is_empty()
+        && (!s.tabs[s.selected].loading || std.perf.now_ns() >= s.tabs[s.selected].cast_after)
         && !s.tabs[s.selected].crashed && s.tabs[s.selected].url != NEW_TAB {
         s.tabs[s.selected].session
     } else { "" }
@@ -118,6 +124,8 @@ fn navigate(mut e: Engine, mut tab: Tab, url: str) {
     tab.navigate_id = e.send("Page.navigate", "{\"url\":${q(url)}}", tab.session)
     tab.pending_url = url.clone()
     tab.loading = tab.navigate_id != 0
+    tab.cast_after = std.perf.now_ns() + 12_000_000
+    tab.paint_deadline = tab.cast_after + 16_000_000
     tab.error = if tab.loading { "" } else { "Could not send navigation to the engine." }
 }
 
@@ -226,6 +234,7 @@ fn popup(mut e: Engine, mut s: State, target: str, url: str) {
 fn present_pixels(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut tab: Tab, pixels: [u8], width: u64, height: u64) needs { ui.WindowHost } {
     let texture = sh.replace_image(tab.image, pixels, width, height)
     if texture.is_none() { return }
+    tab.paint_deadline = 0
     if texture == tab.image {
         // The view already references this texture. Only the pixels changed.
         w.pending = w.pending.join(.Paint)
@@ -312,6 +321,7 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, mut w: ui.Sce
             let frame = params.get_view("frame") ?? return false
             if frame.get_view("parentId").is_some() { return false }
             s.tabs[i].frame_id = str_prop(frame, "id")
+            s.tabs[i].paint_deadline = std.perf.now_ns() + 24_000_000
             visit(mut s, i, str_prop(frame, "url"))
         }
         "Page.navigatedWithinDocument" => {
@@ -322,6 +332,8 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, mut w: ui.Sce
         "Page.frameStartedNavigating" => {
             if !main_frame { return false }
             s.tabs[i].pending_url = str_prop(params, "url")
+            s.tabs[i].cast_after = std.perf.now_ns() + 12_000_000
+            s.tabs[i].paint_deadline = s.tabs[i].cast_after + 16_000_000
             s.tabs[i].loading = true
             s.tabs[i].error = ""
             s.tabs[i].request_id = ""
@@ -336,8 +348,10 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, mut w: ui.Sce
             s.tabs[i].request_id = str_prop(params, "requestId")
             return false
         }
-        "Network.loadingFailed" => {
-            if s.tabs[i].request_id == "" || str_prop(params, "requestId") != s.tabs[i].request_id { return false }
+        "Blood.navigationFailed" | "Network.loadingFailed" => {
+            if method == "Blood.navigationFailed" {
+                if !main_frame { return false }
+            } else if s.tabs[i].request_id == "" || str_prop(params, "requestId") != s.tabs[i].request_id { return false }
             let error = str_prop(params, "errorText")
             if error != "" && error != "net::ERR_ABORTED" { s.tabs[i].error = "Navigation failed: $error" }
             s.tabs[i].loading = false
@@ -538,9 +552,10 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
     let ev = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let text = ui.OutlineText { advance: 8.5 }
     let closing = false
+    let wait_ms = 8u64
     while !closing {
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
-        if !sh.poll_inputs_with(8, mut into, mut w, mut s, text, draw, on) { break }
+        if !sh.poll_inputs_with(wait_ms, mut into, mut w, mut s, text, draw, on) { break }
         let controls = ui.WindowHost.desktop_window_controls(sh.host_handle(), 0)
         if controls != s.window_controls {
             s.window_controls = controls
@@ -577,15 +592,38 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
         }
         update_cast(mut e, s)
         let drain_until = std.perf.now_ns() + 4_000_000
+        // Give input a turn when the budget runs out, then resume the pipe immediately.
+        wait_ms = 0
         for _ in 0..64u64 {
             if std.perf.now_ns() >= drain_until { break }
-            let message = e.receive(0) ?? break
+            let before = e.incoming.len()
+            // Let the writer refill the pipe between chunks of a large PNG.
+            let partial = before > e.start && e.scanned == before
+            let message = e.receive(if partial { 500_000 } else { 0 }) ?? {
+                if e.incoming.len() <= before {
+                    wait_ms = if partial && !e.dead { 1 } else { 8 }
+                    break
+                }
+                continue
+            }
             if process_message(mut e, mut s, mut sh, mut w, message) { w.invalidate() }
         }
         update_cast(mut e, s)
         if e.dead != s.offline {
             s.offline = e.dead
             w.invalidate()
+        }
+        // Keep polling input while waiting for the new texture or the progress deadline.
+        if !closing && !e.dead && s.panel is .Page && !s.tabs.is_empty() {
+            let tab = s.tabs[s.selected]
+            if tab.error == "" && !tab.crashed && std.perf.now_ns() < tab.paint_deadline {
+                wait_ms = std.num.min(wait_ms, 1u64)
+                continue
+            }
+        }
+        if !closing {
+            let kind = w.step_with(s, mut sh, text, draw)
+            if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
         }
         if s.dirty {
             snapshot(mut s)
@@ -595,9 +633,6 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
             }
             s.dirty = false
         }
-        if closing { break }
-        let kind = w.step_with(s, mut sh, text, draw)
-        if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
     }
     e.close()
     sh.close()

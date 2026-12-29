@@ -257,9 +257,11 @@ fn tab_strip(mut v: ui.View<Msg>, s: State) {
 }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xfcfcfe, 1.0)) })
     let address = v.scope_id().child("root").child("toolbar").child("omnibox").child("address")
     let tab = if s.tabs.is_empty() { Tab { target: "", session: "" } } else { s.tabs[s.selected].clone() }
+    // The engine composites the page over white. Avoid shading a window-sized quad behind it.
+    let covered = s.panel is .Page && !tab.crashed && tab.url != NEW_TAB && !tab.image.is_none()
+    let root = v.style(ui.Style { bg: if covered { .None } else { .Some(ui.Color.from_rgb(0xfcfcfe, 1.0)) } })
     let loading = !s.offline && tab.loading
     shortcuts(mut v, address, false, loading && !s.menu_open)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>

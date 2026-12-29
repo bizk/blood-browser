@@ -31,7 +31,7 @@ if [ "$commit" != 427981f4d5a53da52eaa1f70b75170bd23c2de46 ]; then
     echo "Unexpected Blood source revision: $commit" >&2
     exit 1
 fi
-git -C "$temp/source" apply "$here/window-controls.patch"
+git -C "$temp/source" apply "$here/window-controls.patch" "$here/viewport.patch"
 mkdir "$temp/source/pkg/desktop"
 cp "$here/main.blood" "$here/profile.blood" "$here/view.blood" "$here/input.blood" "$here/transport.blood" "$here/transport_tests.blood" "$temp/source/pkg/desktop/"
 cat > "$temp/source/pkg/desktop/package.blood" <<'EOF'

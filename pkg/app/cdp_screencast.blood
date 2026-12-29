@@ -18,6 +18,8 @@ priv struct Cast {
     /// What the last one showed, and when it was taken.
     marks: u64 = 0
     hash: u64 = 0
+    /// Keep the last desktop bitmap so a scroll can stop comparing at the first changed byte.
+    previous: Vec<u8> = []
     at: u64 = 0
     pixel_width: u32 = 0
     pixel_height: u32 = 0
@@ -158,9 +160,15 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
     if c.casts[i].shared_fd < 0 { c.casts[i].at = std.perf.now_ns() }
     c.casts[i].marks = marks
     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
-    let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
-    if c.casts[i].sent > 0 && hash == c.casts[i].hash && w == c.casts[i].pixel_width && h == c.casts[i].pixel_height { return }
-    c.casts[i].hash = hash
+    let same_size = c.casts[i].sent > 0 && w == c.casts[i].pixel_width && h == c.casts[i].pixel_height
+    if c.casts[i].shared_fd >= 0 {
+        if same_size && std.bytes.eq(px.view_of(), c.casts[i].previous.view_of()) { return }
+        c.casts[i].previous = std.mem.take(mut px)
+    } else {
+        let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)
+        if same_size && hash == c.casts[i].hash { return }
+        c.casts[i].hash = hash
+    }
     c.casts[i].pixel_width = w
     c.casts[i].pixel_height = h
     c.casts[i].seen += 1
@@ -169,13 +177,13 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
         // The next write waits for the desktop to consume and acknowledge this frame.
         let written = if w.to_u64() <= DESKTOP_FRAME_EDGE && h.to_u64() <= DESKTOP_FRAME_EDGE {
             let fd = std.os.from_raw(c.casts[i].shared_fd)
-            let n = std.sys.Fs.write_at(fd, 0, px.view_of()) ?? 0
+            let n = std.sys.Fs.write_at(fd, 0, c.casts[i].previous.view_of()) ?? 0
             let _ = std.os.into_raw(move fd)
             n
         } else { 0 }
         let session = c.casts[i].session
         let buffer = c.casts[i].shared_buffer
-        if written != px.len() {
+        if written != c.casts[i].previous.len() {
             stop_cast(mut c, session)
             c.emit_to(session, "Blood.viewportError", "{\"sharedBuffer\":$buffer}")
             return

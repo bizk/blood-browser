@@ -1,0 +1,24 @@
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -1000,5 +1000,20 @@
+         if (slot == UINT32_MAX) return 0;
+     }
+-    // A new texture every upload: the one a submitted frame still reads is never written.
++    // A viewport normally keeps its dimensions. Queue writes follow previous draws
++    // and precede the next submission, so the texture and bind group can stay live.
++    WGPUTexture current = g->images[slot].tex;
++    if (current && wgpuTextureGetWidth(current) == w && wgpuTextureGetHeight(current) == h) {
++        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++        dst.texture = current;
++        WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
++        layout.bytesPerRow = w * 4u;
++        layout.rowsPerImage = h;
++        WGPUExtent3D size = { w, h, 1 };
++        bool failed = false;
++        push_scopes(g);
++        wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &layout, &size);
++        pop_scopes(g, &failed);
++        return failed || is_device_lost(g) ? 0 : image;
++    }
+     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;

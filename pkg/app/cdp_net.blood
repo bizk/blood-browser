@@ -615,7 +615,12 @@ priv fn network_command(mut c: Cdp, mut p: web.Page, session: u32, method: str, 
             if j_bool(v, "enableDurableMessages", false) { c.net.durable = true }
             let most = j_num(v, "maxPostDataSize", -1.0)
             c.net.post_limit = if most >= 0.0 { most.to_u64() } else { std.u64.MAX }
-            for i in 0..c.sess.len() { if c.sess[i].ix == session { c.sess[i].network = method == "Network.enable" } }
+            // The desktop needs failed top-level navigations, without tapping every response body.
+            for s in mut c.sess {
+                if s.ix != session { continue }
+                s.navigation_errors = method == "Network.enable" && j_bool(v, "bloodNavigationErrorsOnly", false)
+                s.network = method == "Network.enable" && !s.navigation_errors
+            }
             net_modes(mut c, mut p)
         }
         "Network.setExtraHTTPHeaders" => {
