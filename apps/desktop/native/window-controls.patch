@@ -1,0 +1,117 @@
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -427,6 +427,9 @@
+     /// also block keyboard/drag delivery to covered hosted sibling views) and `rects[blocking_len..]`
+     /// are interactive non-blocking overlay hits. Rejects `blocking_len > rects.len`.
+     fn set_overlay_hits(host: u64, rects: [ui.engine.ClipRect], blocking_len: u64) -> u64 = "blood_ui_set_overlay_hits"
++    /// Action 0 queries, 1 minimizes, and 2 toggles maximized. Returns 0 for native
++    /// decorations, 1 for client controls, or 2 for maximized client controls.
++    fn desktop_window_controls(host: u64, action: u64) -> u64 = "blood_ui_desktop_window_controls"
+     fn toggle_fullscreen(host: u64) -> u64 = "blood_ui_toggle_fullscreen"
+     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+     fn poll(host: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 = "blood_ui_poll"
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -181,6 +181,10 @@
+     bool                  frame_skipped;
+     bool                  configured;
+     int32_t               pending_w, pending_h;
++    bool                  server_decorations;
++    bool                  pending_maximized;
++    bool                  maximized;
++    uint32_t              normal_w_pt, normal_h_pt;
+     bool                  pending_full;
+     bool                  acked_full; // the last acked configure was fullscreen
+     double                ptr_x, ptr_y;
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -854,9 +854,11 @@
+     s->pending_w = w;
+     s->pending_h = h;
+     s->pending_full = false;
++    s->pending_maximized = false;
+     const uint32_t *st;
+     wl_array_for_each(st, states) {
+         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
++        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->pending_maximized = true;
+     }
+ }
+ static void top_close(void *d, struct xdg_toplevel *t) {
+@@ -876,7 +878,18 @@
+     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
+     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
+     s->configured = true;
+-    if (s->pending_w > 0 && s->pending_h > 0) {
++    if (!s->maximized && s->pending_maximized && !s->pending_full) {
++        s->normal_w_pt = s->w_pt;
++        s->normal_h_pt = s->h_pt;
++    }
++    bool restoring = s->maximized && !s->pending_maximized && !s->pending_full;
++    s->maximized = s->pending_maximized;
++    if (restoring && s->normal_w_pt && s->normal_h_pt) {
++        // A zero configure dimension lets the client choose its restored size.
++        uint32_t w = s->pending_w > 0 ? wayland_points(s, s->pending_w) : s->normal_w_pt;
++        uint32_t h = s->pending_h > 0 ? wayland_points(s, s->pending_h) : s->normal_h_pt;
++        set_size(s, w, h);
++    } else if (s->pending_w > 0 && s->pending_h > 0) {
+         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
+     }
+ }
+@@ -971,7 +984,11 @@
+ };
+ #endif
+ 
+-static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) { (void)d; (void)deco; (void)mode; }
++static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) {
++    (void)deco;
++    LinuxShell *s = d;
++    s->server_decorations = mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
++}
+ static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_configure };
+ 
+ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+@@ -1115,6 +1132,7 @@
+ 
+ static void destroy_toplevel(LinuxShell *s) {
+     if (s->deco) { zxdg_toplevel_decoration_v1_destroy(s->deco); s->deco = NULL; }
++    s->server_decorations = false;
+     if (s->xdg_top) { xdg_toplevel_destroy(s->xdg_top); s->xdg_top = NULL; }
+     if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
+     s->pending_w = 0;
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1756,6 +1756,20 @@
+     return 1;
+ }
+ 
++// Standard X11 windows get their title bar from the window manager.
++uint64_t blood_ui_desktop_window_controls(uint64_t host, uint64_t action) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top || s->server_decorations) return 0;
++    if (action == 1) {
++        xdg_toplevel_set_minimized(s->xdg_top);
++    } else if (action == 2) {
++        if (s->maximized) xdg_toplevel_unset_maximized(s->xdg_top);
++        else xdg_toplevel_set_maximized(s->xdg_top);
++    }
++    if (action != 0) wl_display_flush(s->wl_dpy);
++    return s->maximized ? 2 : 1;
++}
++
+ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
+     BORROW_SHELL(s, host);
+     return s ? toggle_fullscreen(s) : 0;
+--- a/pkg/ui/linux/wayland_stubs.c
++++ b/pkg/ui/linux/wayland_stubs.c
+@@ -6,6 +6,11 @@
+ #endif
+ 
+ #if !defined(UI_LINUX_HAS_SHELL) || !UI_LINUX_HAS_SHELL
++uint64_t blood_ui_desktop_window_controls(uint64_t host, uint64_t action) {
++    (void)host; (void)action;
++    return 0;
++}
++
+ void blood_linux_stage_layer(const void *request, uint64_t count) {
+     (void)request; (void)count;
+ }

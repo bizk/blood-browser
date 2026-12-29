@@ -25,8 +25,9 @@ priv struct Cast {
     shared_fd: i32 = -1
 }
 
-/// Pictures are at least this far apart. Slower than a screen, and enough for any video.
+/// Encoded casts have a lower cadence than the desktop's shared viewport.
 priv const CAST_GAP: u64 = 33_000_000
+priv const DESKTOP_CAST_GAP: u64 = 16_666_667
 /// Drawing on a canvas leaves no trace in the document, so look again this often.
 priv const CAST_LOOK: u64 = 250_000_000
 /// The desktop maps one 4096×4096 RGBA8 buffer per stream.
@@ -120,13 +121,23 @@ priv fn cast_tick(mut c: Cdp, mut p: web.Page) -> u64 needs { std.tasks.Tasks, s
     let now = std.perf.now_ns()
     if !c.frames[0].seen.commit { return now + CAST_GAP }
     let marks = page_marks(mut p)
+    let next = now + CAST_GAP
     for i in 0..c.casts.len() {
         let x: view Cast = c.casts[i]
-        if x.waiting >= x.most || now < x.at + CAST_GAP { continue }
-        if x.sent > 0 && x.marks == marks && now < x.at + CAST_LOOK { continue }
-        cast_one(mut c, mut p, i, marks)
+        if x.waiting >= x.most { continue }
+        let gap = if x.shared_fd >= 0 { DESKTOP_CAST_GAP } else { CAST_GAP }
+        let unchanged = x.sent > 0 && x.marks == marks
+        let due = x.at + if unchanged { CAST_LOOK } else { gap }
+        if now >= due {
+            // Fit shared-viewport paint time inside the display interval.
+            c.casts[i].at = now
+            cast_one(mut c, mut p, i, marks)
+            next = std.num.min(next, now + gap)
+        } else {
+            next = std.num.min(next, std.num.min(due, now + gap))
+        }
     }
-    now + CAST_GAP
+    next
 }
 
 priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.tasks.Tasks, std.sys.Fs } {
@@ -144,7 +155,7 @@ priv fn cast_one(mut c: Cdp, mut p: web.Page, i: u64, marks: u64) needs { std.ta
     let clip = base.Rect { x: p.host.view.scroll.x, y: p.host.view.scroll.y, w: size.w, h: size.h }
     let shot = try screenshot(mut p, clip, false)
     p.host.o.scale = was
-    c.casts[i].at = std.perf.now_ns()
+    if c.casts[i].shared_fd < 0 { c.casts[i].at = std.perf.now_ns() }
     c.casts[i].marks = marks
     let raster.Bitmap { w, h, px } = match move shot { .Ok(m) => move m, .Err(_) => return }
     let hash = std.bytes.load_u64_le(std.hash.blake3(px), 0)

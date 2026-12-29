@@ -7,7 +7,10 @@ forward, reload, and stop. Use the three-dot menu to reorder the selected tab
 or open Bookmarks or History.
 
 The active tab displays the engine's rendered pixels through a private shared
-buffer. Older engine builds use a live PNG stream for compatibility.
+buffer as HTML, styles, and images load. Older engine builds use a live PNG
+stream for compatibility. Window controls appear in the tab strip on Wayland
+when the compositor leaves decorations to the app. Other desktops provide
+the controls in their native title bar.
 
 | Shortcut | Action |
 |---|---|
@@ -45,12 +48,12 @@ unsupported.
 
 ## Build and run
 
-Install Blood 0.0.21, Git, and the native UI dependencies described in the
-[Blood UI documentation](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/ui).
+Install Blood 0.0.25 for the desktop app, along with Git and the dependencies in the
+[Blood UI documentation](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/ui).
 On Linux, these include Clang 19 or newer, Vulkan, wgpu-native v29, and the
 Wayland, XCB, xkbcommon, FreeType, HarfBuzz, and Fontconfig development files.
-Build the engine from the same checkout to enable the shared viewport. The
-launcher prefers this local build and also supports an engine on `PATH`.
+Build the engine from the same checkout with its Blood 0.0.21 pin to enable
+the shared viewport. The launcher also supports an engine on `PATH`.
 From the repository root, run:
 
 ```sh
@@ -61,9 +64,9 @@ sh apps/desktop/native/run.sh
 ```
 
 The build script checks out the pinned Blood source in a temporary directory.
-This works around a Blood 0.0.21 compiler restriction affecting the UI library
-when it is built as an external dependency. Set `BLOOD_SOURCE_REPO` to a local
-Git repository containing the v0.0.21 tag to avoid another download.
+It applies the Wayland window-controls patch before building.
+Set `BLOOD_SOURCE_REPO` to a local Git repository containing the v0.0.25 tag
+to avoid another download.
 The desktop build finds `clang`, `clang-21`, `clang-20`, or `clang-19` on
 `PATH`. Set `BLOOD_CC` to the executable path if you use a custom Clang
 installation. Set it for the engine build as well if `clang` is unavailable

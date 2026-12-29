@@ -12,7 +12,7 @@ fn button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, disabled: bo
 const TAB_STRIP_HEIGHT: f32 = 42.0
 const TOOLBAR_HEIGHT: f32 = 48.0
 
-enum Icon { Back, Forward, Previous, Next, Reload, Close, Plus, Search, Site, Star, Saved, Menu, Extensions, Loading }
+enum Icon { Back, Forward, Previous, Next, Reload, Close, Plus, Search, Site, Star, Saved, Menu, Extensions, Loading, Minimize, Maximize, Restore }
 
 fn icon_line(mut c: ui.canvas.Ctx, pen: ui.canvas.StrokeStyle, x1: f32, y1: f32, x2: f32, y2: f32) {
     c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), pen)
@@ -35,6 +35,22 @@ fn glyph(mut v: ui.View<Msg>, icon: Icon, ink: ui.Color) {
                 c.arc(center, 5.6, -0.6, 4.88, pen)
                 icon_line(mut c, pen, 15.6, 4.0, 15.6, 8.0)
                 icon_line(mut c, pen, 15.6, 8.0, 11.6, 8.0)
+            }
+            .Minimize => icon_line(mut c, pen, 5.0, 12.0, 15.0, 12.0)
+            .Maximize | .Restore => {
+                let restore = icon is .Restore
+                let left = if restore { 4.5 } else { 5.0 }
+                let right = if restore { 12.5 } else { 15.0 }
+                let top = if restore { 7.5 } else { 5.0 }
+                let bottom = if restore { 15.5 } else { 15.0 }
+                icon_line(mut c, pen, left, top, right, top)
+                icon_line(mut c, pen, right, top, right, bottom)
+                icon_line(mut c, pen, right, bottom, left, bottom)
+                icon_line(mut c, pen, left, bottom, left, top)
+                if restore {
+                    icon_line(mut c, pen, 7.5, 4.5, 15.5, 4.5)
+                    icon_line(mut c, pen, 15.5, 4.5, 15.5, 12.5)
+                }
             }
             .Close => {
                 icon_line(mut c, pen, 6.0, 6.0, 14.0, 14.0)
@@ -191,7 +207,8 @@ fn tab_strip(mut v: ui.View<Msg>, s: State) {
     let strip = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xe1e5ee, 1.0)) })
     v.row("tabs", ui.Box { h: .Fixed { pt: TAB_STRIP_HEIGHT }, gap: 2.0, style: strip,
         pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, specified: true }, align: .Center }) { mut v =>
-        let available = s.width.to_u64().saturating_sub(52)
+        let controls_width = if s.window_controls == 0 { 0 } else { 102 }
+        let available = s.width.to_u64().saturating_sub(52 + controls_width)
         let overflow = s.tabs.len() > available / 108
         let available = if overflow { available.saturating_sub(56) } else { available }
         let count = minimum(s.tabs.len(), std.num.max(1u64, available / 108))
@@ -228,6 +245,14 @@ fn tab_strip(mut v: ui.View<Msg>, s: State) {
         }
         if overflow { icon_button(mut v, "next", "Next tab", .Next, .Cycle(1), s.tabs.len() <= 1, 26.0) }
         icon_button(mut v, "new", "New tab", .Plus, .NewTab, s.offline || s.tabs.len() >= MAX_TABS)
+        if s.window_controls != 0 {
+            v.row("space", ui.Box { w: .Fill }) { mut v => () }
+            let maximized = s.window_controls == 2
+            icon_button(mut v, "minimize-window", "Minimize window", .Minimize, .MinimizeWindow)
+            icon_button(mut v, "maximize-window", if maximized { "Restore window" } else { "Maximize window" },
+                if maximized { .Restore } else { .Maximize }, .ToggleMaximized)
+            icon_button(mut v, "close-window", "Close window", .Close, .CloseWindow)
+        }
     }
 }
 
@@ -274,7 +299,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.label("This tab stopped working.")
                     button(mut v, "reload", "Reload page", .Reload, s.offline)
                 }
-            } else if tab.url == NEW_TAB && (!tab.loading || tab.image.is_none()) {
+            } else if tab.url == NEW_TAB {
                 v.col("new-tab-page", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 20.0 }) { mut v =>
                     let brand = v.style(ui.Style { font: ui.Font.sized(42.0, ui.FACE_MEDIUM),
                         color: .Some(ui.Color.from_rgb(0x9e2043, 1.0)), text_trim: .Cap, text_align: .Some(.Center) })

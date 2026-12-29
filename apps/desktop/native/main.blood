@@ -10,6 +10,7 @@ enum Msg {
     Reload, Stop, History(i64), Input(ui.InputEvent)
     Show(Panel), ToggleMenu, Bookmark, RemoveBookmark(str), ClearHistory
     Install, Uninstall(str), ExtensionAction(str), Restart
+    MinimizeWindow, ToggleMaximized, CloseWindow
 }
 
 struct Tab {
@@ -48,6 +49,7 @@ struct State {
     dirty: bool = false
     offline: bool = false
     notice: str = ""
+    window_controls: u64 = 0
     width: u32 = 1100
     height: u32 = 690
 }
@@ -87,7 +89,8 @@ fn attach(mut e: Engine, s: State, target: str, url: str) -> Option<Tab> {
 }
 
 fn update_cast(mut e: Engine, s: State) needs { std.sys.Fs } {
-    let session = if !e.dead && s.panel is .Page && !s.tabs.is_empty() && !s.tabs[s.selected].crashed {
+    let session = if !e.dead && s.panel is .Page && !s.tabs.is_empty()
+        && !s.tabs[s.selected].crashed && s.tabs[s.selected].url != NEW_TAB {
         s.tabs[s.selected].session
     } else { "" }
     if session == e.cast_session { return }
@@ -220,7 +223,19 @@ fn popup(mut e: Engine, mut s: State, target: str, url: str) {
     }
 }
 
-fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.json.Value) -> bool needs { ui.WindowHost, std.sys.Fs } {
+fn present_pixels(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut tab: Tab, pixels: [u8], width: u64, height: u64) needs { ui.WindowHost } {
+    let texture = sh.replace_image(tab.image, pixels, width, height)
+    if texture.is_none() { return }
+    if texture == tab.image {
+        // The view already references this texture. Only the pixels changed.
+        w.pending = w.pending.join(.Paint)
+    } else {
+        tab.image = texture
+        w.invalidate()
+    }
+}
+
+fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, mut w: ui.Scene<Msg>, message: std.json.Value) -> bool needs { ui.WindowHost, std.sys.Fs } {
     let method = str_prop(message, "method")
     let session = str_prop(message, "sessionId")
     let id = int_prop(message, "id")
@@ -344,22 +359,18 @@ fn process_message(mut e: Engine, mut s: State, mut sh: ui.Window, message: std.
             let seq = int_prop(params, "sessionId")
             let width = int_prop(params, "width")
             let height = int_prop(params, "height")
-            let uploaded = if i == s.selected && s.panel is .Page && e.read_pixels(width, height) {
-                let texture = sh.replace_image(s.tabs[i].image, e.pixels.view_of(), width, height)
-                if !texture.is_none() { s.tabs[i].image = texture }
-                !texture.is_none()
-            } else { false }
+            if i == s.selected && s.panel is .Page && s.tabs[i].url != NEW_TAB && e.read_pixels(width, height) {
+                present_pixels(mut sh, mut w, mut s.tabs[i], e.pixels.view_of(), width, height)
+            }
             let _ = e.send("Page.screencastFrameAck", "{\"sessionId\":$seq,\"sharedBuffer\":$buffer}", session)
-            return uploaded
+            return false
         }
         "Page.screencastFrame" => {
-            if i != s.selected || !(s.panel is .Page) || session != e.cast_session || e.frame_buffer != 0 { return false }
+            if i != s.selected || !(s.panel is .Page) || session != e.cast_session || e.frame_buffer != 0 || s.tabs[i].url == NEW_TAB { return false }
             let bytes = std.enc.base64_decode_vec(str_prop(params, "data"), .Standard) ?? return false
             let picture = image.decode(bytes.view_of(), image.Caps {}) ?? return false
-            let image = sh.replace_image(s.tabs[i].image, picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
-            if image.is_none() { return false }
-            s.tabs[i].image = image
-            return i == s.selected
+            present_pixels(mut sh, mut w, mut s.tabs[i], picture.pixels.view_of(), picture.w.to_u64(), picture.h.to_u64())
+            return false
         }
         _ => return false
     }
@@ -397,6 +408,8 @@ fn handle(mut e: Engine, mut s: State, mut sh: ui.Window, message: Msg) needs { 
     if !(message is .ToggleMenu | .Input(_)) { s.menu_open = false }
     match message {
         .ToggleMenu => s.menu_open = !s.menu_open
+        .MinimizeWindow => { let _ = ui.WindowHost.desktop_window_controls(sh.host_handle(), 1) }
+        .ToggleMaximized => { let _ = ui.WindowHost.desktop_window_controls(sh.host_handle(), 2) }
         .NewTab => if !e.dead && s.tabs.len() < MAX_TABS {
             if create_tab(mut e, s) is .Some(tab) {
                 s.tabs.push(move tab)
@@ -515,7 +528,7 @@ fn handle(mut e: Engine, mut s: State, mut sh: ui.Window, message: Msg) needs { 
 }
 
 fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let sh = ui.Window.open(1100.0, 780.0, "Blood Browser", .Light, .Standard {})
+    let sh = ui.Window.open(1100.0, 780.0, "Blood Browser", .Light, .Standard { min_w_pt: 420.0, min_h_pt: 260.0 })
     if !sh.is_open() { return 2 }
     let e = Engine.open(dir) ?? { sh.close(); return 3 }
     let s = State { profile: move profile }
@@ -524,9 +537,15 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
     let w = ui.Scene.open<Msg>(2048, 1100.0, 780.0)
     let ev = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let text = ui.OutlineText { advance: 8.5 }
-    while true {
+    let closing = false
+    while !closing {
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 32)
-        if !sh.poll_inputs_with(12, mut into, mut w, mut s, text, draw, on) { break }
+        if !sh.poll_inputs_with(8, mut into, mut w, mut s, text, draw, on) { break }
+        let controls = ui.WindowHost.desktop_window_controls(sh.host_handle(), 0)
+        if controls != s.window_controls {
+            s.window_controls = controls
+            w.invalidate()
+        }
         let width = std.f32.max(1.0, w.slab.v.vw).to_u32()
         let height = std.f32.max(1.0, w.slab.v.vh - TAB_STRIP_HEIGHT - TOOLBAR_HEIGHT).to_u32()
         if width != s.width || height != s.height {
@@ -536,6 +555,7 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
             w.invalidate()
         }
         for message in std.mem.take(mut s.actions) {
+            if message is .CloseWindow { closing = true; break }
             if message is .Restart && e.dead {
                 if Engine.open(dir) is .Some(fresh) {
                     snapshot(mut s)
@@ -560,7 +580,7 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
         for _ in 0..64u64 {
             if std.perf.now_ns() >= drain_until { break }
             let message = e.receive(0) ?? break
-            if process_message(mut e, mut s, mut sh, message) { w.invalidate() }
+            if process_message(mut e, mut s, mut sh, mut w, message) { w.invalidate() }
         }
         update_cast(mut e, s)
         if e.dead != s.offline {
@@ -575,6 +595,7 @@ fn run(dir: str, move profile: Profile) -> u8 needs { ui.WindowHost, std.sys.Pro
             }
             s.dirty = false
         }
+        if closing { break }
         let kind = w.step_with(s, mut sh, text, draw)
         if !(kind is .Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
     }

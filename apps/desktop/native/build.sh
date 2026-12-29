@@ -24,14 +24,14 @@ source_repo=${BLOOD_SOURCE_REPO:-https://github.com/anomalyco/blood.git}
 temp=$(mktemp -d "${TMPDIR:-/tmp}/blood-desktop-build.XXXXXXXX")
 trap 'rm -rf "$temp"' EXIT HUP INT TERM
 
-# Blood 0.0.21's external-package FFI flags reject the UI backend's inline
-# assembly. Build against the same pinned UI as workspace source instead.
-git -c advice.detachedHead=false clone --quiet --depth 1 --branch v0.0.21 "$source_repo" "$temp/source"
+# Build the pinned UI as workspace source with the Wayland window controls.
+git -c advice.detachedHead=false clone --quiet --depth 1 --branch v0.0.25 "$source_repo" "$temp/source"
 commit=$(git -C "$temp/source" rev-parse HEAD)
-if [ "$commit" != 37743b769c9addf5c6ed0357caede6d6e8979992 ]; then
+if [ "$commit" != 427981f4d5a53da52eaa1f70b75170bd23c2de46 ]; then
     echo "Unexpected Blood source revision: $commit" >&2
     exit 1
 fi
+git -C "$temp/source" apply "$here/window-controls.patch"
 mkdir "$temp/source/pkg/desktop"
 cp "$here/main.blood" "$here/profile.blood" "$here/view.blood" "$here/input.blood" "$here/transport.blood" "$here/transport_tests.blood" "$temp/source/pkg/desktop/"
 cat > "$temp/source/pkg/desktop/package.blood" <<'EOF'
@@ -42,4 +42,4 @@ Package {
 }
 EOF
 cd "$temp/source"
-BLOOD_TOOLCHAIN=0.0.21 blood build desktop.main -o "$output"
+BLOOD_TOOLCHAIN=0.0.25 blood build desktop.main -o "$output"
